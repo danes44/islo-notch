@@ -45,6 +45,7 @@ export global Icons {
     out property <string> check: "m5 12.5 4.5 4.5L19 7.5";
     out property <string> drop-arrow: "M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.25h14";
     out property <string> file: "M6 2.75h7.5L18.25 7.5v13.75H6zM13.5 2.75V7.5h4.75";
+    out property <string> snowflake: "M12 2v20M3.34 7l17.32 10M20.66 7 3.34 17M9.4 3 12 5.6 14.6 3M9.4 21 12 18.4 14.6 21M21.09 9.75 17.54 8.8 18.49 5.25M18.49 18.75 17.54 15.2 21.09 14.25M5.51 5.25 6.46 8.8 2.91 9.75M2.91 14.25 6.46 15.2 5.51 18.75";
 }
 
 // ---------------- Islo brand (Mochi) ----------------
@@ -75,6 +76,20 @@ export component BrandMark inherits Rectangle {
     }
 }
 
+/// What Mochi wears (Settings > Mochi > Wardrobe), shared by every Mochi in
+/// one window: Rust sets it (all 0 while Mochi isn't dressed). A Mochi can
+/// still be given its own clothes (the Settings preview, a visiting pet).
+export global PetWear {
+    in-out property <int> hat: 0;   // 0 none, 1 beanie, 2 earmuffs
+    in-out property <int> neck: 0;  // 0 none, 1 scarf
+    in-out property <int> coat: 0;  // 0 none, 1 puffer jacket, 2 knit sweater
+    in-out property <int> feet: 0;  // 0 none, 1 snow boots
+    in-out property <color> hat-color: #fc90bc;
+    in-out property <color> neck-color: #71bfff;
+    in-out property <color> coat-color: #f99f55;
+    in-out property <color> feet-color: #6fd087;
+}
+
 /// Mochi, the Islo mascot and pet: the brand's small drawing (chunkier ears,
 /// bigger eyes, no shoulders). Colors come from Settings so they can be anything.
 /// `orient`: 0 upright, 1 upside down (hanging below an edge), 2 ears to the left,
@@ -101,6 +116,15 @@ export component Mochi inherits Rectangle {
     in property <bool> crumbs: false;  // chomping
     in property <bool> hearts: false;  // a heart floats up (love, or a treat it liked)
     in property <brush> eye-ring: transparent; // outline when the eye color is close to the body
+    // clothes (see PetWear); drawn on the body, so they squash, stretch and turn with it
+    in property <int> hat: PetWear.hat;
+    in property <int> neck: PetWear.neck;
+    in property <int> coat: PetWear.coat;
+    in property <int> feet: PetWear.feet;
+    in property <color> hat-color: PetWear.hat-color;
+    in property <color> neck-color: PetWear.neck-color;
+    in property <color> coat-color: PetWear.coat-color;
+    in property <color> feet-color: PetWear.feet-color;
     width: 20px;
     height: 20px;
     // px per drawing unit (the artboard is 56 units, starting at 4)
@@ -292,6 +316,242 @@ export component Mochi inherits Rectangle {
             border-radius: min(self.width, self.height) / 2;
             background: root.eyes;
         }
+
+        // ---- clothes: boots, coat, scarf, hat (later ones on top) ----
+        property <length> fine: min(self.ux, self.uy);
+        if root.feet == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.feet-color;
+            commands: root.rr(18.5, 48.5, 9, 7.5, 3) + root.rr(36.5, 48.5, 9, 7.5, 3);
+        }
+        if root.feet == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: #f5f5f5;
+            commands: root.rr(18.5, 48.5, 9, 2.6, 1.3) + root.rr(36.5, 48.5, 9, 2.6, 1.3);
+        }
+        if root.feet == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: #00000059;
+            commands: root.rr(18.5, 54.4, 9, 1.6, 0.8) + root.rr(36.5, 54.4, 9, 1.6, 0.8);
+        }
+        if root.coat != 0 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.coat-color;
+            // the puffer is a little puffy: its own color as an outline
+            stroke: root.coat == 1 ? root.coat-color : transparent;
+            stroke-width: 1.6 * body.fine;
+            commands: "M " + root.p(12.3, 44) + "Q " + root.p(32, 49) + root.p(51.7, 44) + "Q " + root.p(47.3, 51) + root.p(39, 51)
+                + "L " + root.p(25, 51) + "Q " + root.p(16.7, 51) + root.p(12.3, 44) + "Z";
+        }
+        if root.coat == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #00000038;
+            stroke-width: 0.9 * body.fine;
+            commands: "M " + root.p(14.5, 47.6) + "Q " + root.p(32, 52) + root.p(49.5, 47.6);
+        }
+        if root.coat == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #ffffffb3;
+            stroke-width: 0.9 * body.fine;
+            commands: "M " + root.p(32, 46.6) + "L " + root.p(32, 51.4);
+        }
+        if root.coat == 2 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #ffffff8c;
+            stroke-width: 0.9 * body.fine;
+            stroke-line-join: round;
+            commands: "M " + root.p(15, 48) + "L " + root.p(18, 46.6) + root.p(21, 48) + root.p(24, 46.6) + root.p(27, 48) + root.p(30, 46.6)
+                + root.p(33, 48) + root.p(36, 46.6) + root.p(39, 48) + root.p(42, 46.6) + root.p(45, 48) + root.p(48, 46.6);
+        }
+        if root.neck == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.neck-color;
+            commands: "M " + root.p(11.5, 42) + "Q " + root.p(32, 47) + root.p(52.5, 42) + "L " + root.p(49, 48) + "Q " + root.p(32, 53) + root.p(15, 48) + "Z "
+                + "M " + root.p(41, 46) + "L " + root.p(47, 45.5) + root.p(49, 58) + root.p(43, 58.5) + "Z";
+        }
+        if root.neck == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #ffffff73;
+            stroke-width: 0.9 * body.fine;
+            commands: "M " + root.p(13.4, 45) + "Q " + root.p(32, 50) + root.p(50.6, 45);
+        }
+        if root.neck == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: root.neck-color;
+            stroke-width: 0.9 * body.fine;
+            stroke-line-cap: round;
+            commands: "M " + root.p(43.6, 58.4) + "L " + root.p(43.8, 59.8) + "M " + root.p(45.6, 58.2) + "L " + root.p(45.8, 59.6)
+                + "M " + root.p(47.6, 58) + "L " + root.p(47.8, 59.4);
+        }
+        if root.hat == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.hat-color;
+            commands: "M " + root.p(14, 25) + "C " + root.p(14, 11) + root.p(22, 6.5) + root.p(32, 6.5) + "C " + root.p(42, 6.5) + root.p(50, 11) + root.p(50, 25) + "Z "
+                + root.rr(12.5, 20, 39, 7, 3.5);
+        }
+        if root.hat == 1 : Path {
+            // the cuff's ribs
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #00000029;
+            stroke-width: 0.8 * body.fine;
+            commands: root.rib(16) + root.rib(19) + root.rib(22) + root.rib(25) + root.rib(28) + root.rib(31) + root.rib(34) + root.rib(37)
+                + root.rib(40) + root.rib(43) + root.rib(46) + root.rib(49);
+        }
+        if root.hat == 1 : Path {
+            // ears poke out through holes in the beanie
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.head;
+            commands: "M " + root.p(18.2, 15) + "L " + root.p(20, 10) + "Q " + root.p(21.5, 7.5) + root.p(23, 10) + "L " + root.p(26, 15) + "Z "
+                + "M " + root.p(38, 15) + "L " + root.p(41, 10) + "Q " + root.p(42.5, 7.5) + root.p(44, 10) + "L " + root.p(45.8, 15) + "Z";
+        }
+        if root.hat == 1 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: #0000004d;
+            stroke-width: 0.9 * body.fine;
+            commands: "M " + root.p(17.6, 15.2) + "Q " + root.p(22, 13.8) + root.p(26.6, 15.2) + "M " + root.p(37.4, 15.2) + "Q " + root.p(42, 13.8) + root.p(46.4, 15.2);
+        }
+        if root.hat == 1 : Path {
+            // the pom-pom
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: #f5f5f5;
+            commands: root.circle(root.tx(32, 7.6), root.ty(32, 7.6), 3.5);
+        }
+        if root.hat == 2 : Path {
+            // the earmuffs' band, over the top of the head
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: transparent;
+            stroke: root.hat-color;
+            stroke-width: 2.6 * body.fine;
+            stroke-line-cap: round;
+            commands: "M " + root.p(13, 26) + "C " + root.p(13, 4.5) + root.p(51, 4.5) + root.p(51, 26);
+        }
+        if root.hat == 2 : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 4;
+            viewbox-y: 4;
+            viewbox-width: 56;
+            viewbox-height: 56;
+            fill: root.hat-color;
+            stroke: #f5f5f5;
+            stroke-width: 1.6 * body.fine;
+            commands: root.ell(11.6, 30, 4.4, 6) + root.ell(52.4, 30, 4.4, 6);
+        }
+    }
+
+    // ---- clothes geometry: drawn upright (drawing units), turned with `orient`
+    // (1 flips it upside down, 2 and 3 turn it so the ears face left or right) ----
+    pure function tx(x: float, y: float) -> float {
+        orient == 0 || orient == 1 ? x : orient == 2 ? y : 64 - y
+    }
+    pure function ty(x: float, y: float) -> float {
+        orient == 0 ? y : orient == 1 ? 64 - y : orient == 2 ? 64 - x : x
+    }
+    pure function p(x: float, y: float) -> string {
+        "\{tx(x, y)} \{ty(x, y)} "
+    }
+    // a rounded rectangle
+    pure function rr(x: float, y: float, w: float, h: float, r: float) -> string {
+        "M " + p(x + r, y) + "L " + p(x + w - r, y) + "Q " + p(x + w, y) + p(x + w, y + r) + "L " + p(x + w, y + h - r) + "Q " + p(x + w, y + h) + p(x + w - r, y + h)
+            + "L " + p(x + r, y + h) + "Q " + p(x, y + h) + p(x, y + h - r) + "L " + p(x, y + r) + "Q " + p(x, y) + p(x + r, y) + "Z "
+    }
+    // one rib of the beanie's cuff
+    pure function rib(x: float) -> string {
+        "M " + p(x, 21) + "L " + p(x, 26)
+    }
+    // an ellipse (its radii swap when Mochi lies on its side)
+    pure function ell(x: float, y: float, rx: float, ry: float) -> string {
+        ell-at(tx(x, y), ty(x, y), upright ? rx : ry, upright ? ry : rx)
+    }
+    pure function ell-at(cx: float, cy: float, a: float, b: float) -> string {
+        "M \{cx - a} \{cy} A \{a} \{b} 0 1 0 \{cx + a} \{cy} A \{a} \{b} 0 1 0 \{cx - a} \{cy} Z "
     }
 
     // ---- marks beside Mochi (only while the mood is fresh) ----

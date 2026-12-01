@@ -16,8 +16,8 @@ use crate::platform::{self, Kind, WinWindow};
 use crate::shelf::{self, DropEvent, Entry};
 use crate::spring::Spring;
 use crate::system::{self, Battery};
-use crate::{Island, IslandTheme, MediaRow, NearbyItem, NoteItem, PetSkin, SettingsWindow, ShelfItem};
-use crate::{audio, brightness, game, glass, live, lyrics, media, notify, package, pet, update};
+use crate::{DecorBar, DecorBulb, DecorPiece, DecorTick, WhatsNew, Island, IslandTheme, MediaRow, NearbyItem, NoteItem, PetSkin, PetWalker, PetWear, SettingsWindow, ShelfItem};
+use crate::{audio, brightness, decor, game, glass, gpu, live, lyrics, media, notify, package, pet, snow, update};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -38,6 +38,8 @@ const COMPACT_MAX: f32 = 300.0;
 const EXPANDED_W: f32 = 380.0;
 const HUD_W: f32 = 260.0;
 const NOTCH_R: f32 = 14.0; // radius-tile: compact corners
+/// Settings' sidebar width (logical px, as in settings.slint).
+const SETTINGS_SIDEBAR: f32 = 248.0;
 const ISLAND_R: f32 = 30.0; // radius-island: expanded corners
 const FLOAT_GAP: f32 = 8.0; // dynamic pill: how far it floats off the screen edge
 const PAD: f32 = 16.0;
@@ -78,6 +80,12 @@ const C_CALL: i32 = 17;
 const C_NOTE_NEW: i32 = 18;
 /// Quiet pill: featured feature on the left, date + battery on the right.
 const C_GLANCE: i32 = 19;
+/// Snow: the one-time "there's snow now" hello, and "Snow on" after Settings.
+const C_SNOW: i32 = 20;
+/// Settings' Snow page.
+const PAGE_SNOW: i32 = 11;
+/// The version whose "What's new" tour shows once after updating (see `tour_check`).
+const TOUR: &str = "1.3";
 
 // panels
 const P_MEDIA: i32 = 0;
@@ -186,9 +194,55 @@ struct View {
     glass_dark: bool,
 }
 
+/// The winter decorations' window along the taskbar's top edge, and what it
+/// was last set up for (a change of any of it sets it up again).
+struct Decor {
+    win: DecorBar,
+    native: Rc<WinWindow>,
+    key: String,
+}
+
+/// Mochi on a walk along the taskbar's snow drift (see "taskbar walk").
+struct Walk {
+    win: PetWalker,
+    native: Rc<WinWindow>,
+    scale: f32,
+    /// Mochi's middle, and where its boots are (eased onto the drift), screen px
+    x: f32,
+    y: f32,
+    dir: f32,
+    /// where it walks off, and where it stops to watch a flake
+    end: f32,
+    play_at: f32,
+    played: bool,
+    /// standing still until then (watching a flake, landing a hop)
+    still_until: Option<Instant>,
+    last: Instant,
+    /// px left until the next footprint, and which foot
+    step_left: f32,
+    left_foot: bool,
+    /// how far its boots sit above the window's bottom (logical px)
+    feet_gap: f32,
+    /// the decorations it has stopped at (or hopped over) on this walk
+    seen: Vec<usize>,
+    /// put on the taskbar by hand: walks with or without snow
+    manual: bool,
+    /// the taskbar's top edge (screen px): where it walks when there's no drift
+    bar_top: f32,
+}
+
+/// Mochi hanging from the pointer, carried anywhere on the screen.
+struct Held {
+    win: PetWalker,
+    native: Rc<WinWindow>,
+}
+
 struct App {
     views: Vec<View>,
     settings: Option<SettingsWindow>,
+    /// Settings' live glass: the frosted monitor behind it, that monitor's
+    /// top-left (physical px), and the monitor.
+    settings_backdrop: Option<(glass::Backdrop, (i32, i32), HMONITOR)>,
     cfg: Config,
 
     hud_active: bool,
@@ -200,6 +254,27 @@ struct App {
     /// A game is in front (see update_game_focus): the islands let every
     /// click and hover through to it and never open.
     game_focus: bool,
+    /// Snow (its own thread, drawing on the graphics card), while it's on.
+    snow: Option<snow::Snow>,
+    /// What the snow thread was last told (paused or not).
+    snow_paused: Option<bool>,
+    /// The card couldn't draw snow: don't try again until Settings changes.
+    snow_failed: bool,
+    /// Mochi walking along the taskbar's snow (its own small window), while it does.
+    walk: Option<Walk>,
+    walk_timer: Timer, // when the next walk starts
+    /// The winter decorations on the taskbar, while they're up; a slow check
+    /// that follows the taskbar (and the calendar), and the lights' twinkle.
+    decor: Option<Decor>,
+    decor_timer: Timer,
+    decor_tick: Timer,
+    /// The "What's new" tour while it's open, and the clock its pictures move by.
+    tour: Option<(WhatsNew, Rc<WinWindow>)>,
+    tour_tick: Timer,
+    /// Mochi carried over the screen in its own window, while it is.
+    held: Option<Held>,
+    /// A full-screen program covers the taskbar's monitor (no taskbar walks then).
+    bar_covered: bool,
     sys_anim: bool,
     /// Taskbar thickness in logical px while in taskbar mode (0 otherwise):
     /// the quiet island is exactly as tall, like a notch in the menu bar.
@@ -535,12 +610,8 @@ impl App {
         if !self.cfg.header_date {
             return String::new();
         }
-        let n = self.panels(v).len();
-        let tabs = if n > 1 { n as f32 * 30.0 } else { 0.0 };
-        let ring = if self.cfg.battery && self.battery.present && v.panel != P_POWER { 26.0 } else { 0.0 };
-        // pin and settings (30 px each) and the 8 px between them and the clock
-        let room = EXPANDED_W - 2.0 * PAD - tabs - ring - 2.0 * 30.0 - 8.0 - 8.0;
-        fit_clock(self.cfg.clock, &self.time_text, &self.date_text, room)
+        let ring = self.cfg.battery && self.battery.present && v.panel != P_POWER;
+        fit_clock(self.cfg.clock, &self.time_text, &self.date_text, header_clock_room(self.panels(v).len(), ring))
     }
 
     fn push_clock(&self) {
@@ -745,7 +816,7 @@ impl App {
     fn peek_ok(&self, v: &View) -> bool {
         let c = &self.cfg;
         let size = pet::SIZES[c.pet_size.clamp(0, 2) as usize];
-        c.pet && c.pet_peek && !self.reduce_motion() && self.away.is_none() && self.visitor.is_none() && !self.game_focus
+        c.pet && c.pet_peek && !self.reduce_motion() && self.away.is_none() && self.visitor.is_none() && !self.game_focus && self.walk.is_none()
             && v.shown && !v.dragging && !v.drag_over && !v.pressed
             && !(v.expanded && v.panel == P_PET)
             && v.h.target.max(v.h.value) + size * 0.8 <= WIN_H
@@ -1163,6 +1234,7 @@ impl App {
         let Some(v) = self.views.get(i) else { return };
         let (ww, wh) = self.win_size(v);
         let size = pet::SIZES[self.cfg.pet_size.clamp(0, 2) as usize];
+        let scale = v.win.scale();
         let isl = v.island.clone_strong();
         if !self.carrying {
             self.carrying = true;
@@ -1171,12 +1243,20 @@ impl App {
             isl.set_peek_turning(false);
             self.set_act(pet::face::SURPRISED, true);
             isl.global::<PetSkin>().set_jolt(0.14); // dangling: a little stretched
-            // The press can belong to the pill or the Pet tab, which may close
-            // mid-drag and miss the release. So while held (only then), follow
-            // the real pointer each frame and let go when the button is up.
-            self.carry_watch.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-                with_app(|a| a.carry_follow(i));
-            });
+            // Carried in a window of its own, so it can go anywhere on the
+            // screen; let go, and it lands on the island or the taskbar,
+            // whichever is nearer (see screen_drop).
+            if let Some((win, native)) = self.make_walker(scale) {
+                isl.set_peek_away(true);
+                self.start_hold(win, native);
+            } else {
+                // The press can belong to the pill or the Pet tab, which may close
+                // mid-drag and miss the release. So while held (only then), follow
+                // the real pointer each frame and let go when the button is up.
+                self.carry_watch.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                    with_app(|a| a.carry_follow(i));
+                });
+            }
         }
         isl.set_peek_free(true);
         isl.set_peek_fx(clamp_safe(x, size / 2.0, ww - size / 2.0));
@@ -1233,8 +1313,18 @@ impl App {
         true
     }
 
-    /// Let go: Mochi lands on the nearest spot around the island with a squash.
+    /// Let go over the island. Carried in its own window, Mochi lands on the
+    /// island or the taskbar, whichever is nearer.
     fn pet_drop(&mut self, i: usize, x: f32, y: f32) {
+        if self.held.is_some() {
+            self.screen_drop();
+            return;
+        }
+        self.land_peek(i, x, y);
+    }
+
+    /// Mochi lands on the nearest spot around island `i` with a squash.
+    fn land_peek(&mut self, i: usize, x: f32, y: f32) {
         if !self.carrying {
             return;
         }
@@ -1703,28 +1793,9 @@ impl App {
                     let h = 16.0 + n * 20.0;
                     return (EXPANDED_W, h, (h / 2.0).min(ISLAND_R), v.tab_center);
                 }
-                let w = match kind {
-                    // one lyric line: stays a pill, widened so lines fit
-                    C_MEDIA if self.synced_on() => EXPANDED_W,
-                    C_MEDIA | C_DROP | C_ERROR => (base + 60.0).clamp(260.0, COMPACT_MAX),
-                    C_CHARGING | C_LOW | C_MIC | C_CAMERA | C_FOCUS | C_PET => base.max(220.0),
-                    C_NEARBY | C_CALL | C_NOTE_NEW => (base + 60.0).clamp(260.0, COMPACT_MAX),
-                    C_NOTIFY => base.max(220.0),
-                    C_GLANCE => {
-                        // featured glyph, note icons, clock/date text, battery ring
-                        // (in the taskbar the clock and battery are already beside it)
-                        let tb = self.cfg.taskbar;
-                        let text = if tb { 0.0 } else { self.clock_text().chars().count() as f32 * 6.6 };
-                        let featured = if self.featured() == 0 { 0.0 } else { 32.0 };
-                        let notes = if self.notes_on() && self.unread > 0 { 56.0 } else { 0.0 };
-                        let ring = if !tb && self.cfg.battery && self.battery.present { 30.0 } else { 0.0 };
-                        base.max(24.0 + featured + notes + text + ring + 12.0).min(COMPACT_MAX)
-                    }
-                    _ => base,
-                };
-                // taskbar mode: live things sit in wings either side of an
-                // empty notch, like the notch apps on a MacBook
-                let w = if self.cfg.taskbar && !matches!(kind, C_IDLE | C_PET | C_GLANCE) { w.max(TB_WINGS_W) } else { w };
+                // the state's own width, grown to fit what the island measured it shows
+                let rule = compact_rule_w(kind, base, self.synced_on(), self.cfg.taskbar);
+                let w = compact_fit_w(rule, v.island.get_compact_need());
                 (w, self.compact_h(), self.compact_r())
             }
         };
@@ -1829,11 +1900,13 @@ impl App {
     /// otherwise drop the captures and the hook.
     fn update_glass(&mut self) {
         let want = self.glass_live() && self.views.iter().any(|v| v.shown);
-        system::watch_backdrop(want);
+        let settings = self.settings_glass_live();
+        system::watch_backdrop(want || settings);
         if want {
-            self.capture_glass_all();
+            for i in 0..self.views.len() {
+                self.capture_glass(i);
+            }
         } else {
-            self.glass_timer.stop();
             for v in &mut self.views {
                 v.backdrop = None;
                 v.glass_dark = false;
@@ -1841,11 +1914,140 @@ impl App {
                 v.island.global::<IslandTheme>().set_glass_dark_ink(false);
             }
         }
+        if settings {
+            self.capture_settings_glass();
+        } else {
+            self.drop_settings_glass();
+        }
+        if !want && !settings {
+            self.glass_timer.stop();
+        }
+        // the graphics card only while a glass drawn on it is up (frees the driver's memory)
+        let gpu_in_use = self.views.iter().any(|v| v.backdrop.as_ref().is_some_and(|b| b.on_gpu())) || self.settings_backdrop.is_some();
+        if !gpu_in_use {
+            gpu::release();
+        }
     }
 
     fn capture_glass_all(&mut self) {
         for i in 0..self.views.len() {
             self.capture_glass(i);
+        }
+        self.capture_settings_glass();
+    }
+
+    /// Settings wears the island's live glass (it bends and lights what's
+    /// behind it): Liquid Glass in this window, Live, and hardware acceleration
+    /// on (it's too big to draw on the processor; without it, Windows' blur).
+    /// Goes by what the window shows, before Save.
+    fn settings_glass_live(&self) -> bool {
+        let Some(s) = &self.settings else { return false };
+        self.settings_glass() && s.get_glass_live() && s.get_glass_gpu() && self.transparency && !(s.get_glass_saver() && self.battery.saver)
+    }
+
+    fn drop_settings_glass(&mut self) {
+        if self.settings_backdrop.take().is_some() {
+            gpu::trim();
+        }
+        if let Some(s) = &self.settings {
+            s.set_glass_shown(false);
+        }
+    }
+
+    /// Look at the whole monitor behind Settings (so moving the window only
+    /// draws again), then draw its glass.
+    fn capture_settings_glass(&mut self) {
+        if !self.settings_glass_live() {
+            self.drop_settings_glass();
+            return;
+        }
+        let Some(s) = &self.settings else { return };
+        let Some(w) = platform::native(s.window()) else { return };
+        let hwnd = w.hwnd();
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return;
+        }
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let m = system::monitor_rect(mon);
+        let mut ours: Vec<HWND> = self.views.iter().map(|v| v.win.hwnd()).collect();
+        ours.push(hwnd);
+        ours.extend(snow::overlays());
+        // a strong frost: small text sits on this glass
+        let r = (14.0 * w.scale()).round() as usize;
+        match glass::capture_blurred(m.left, m.top, m.right - m.left, m.bottom - m.top, r, &ours, true) {
+            Some(b) if b.on_gpu() => {
+                self.settings_backdrop = Some((b, (m.left, m.top), mon));
+                self.render_settings_glass();
+            }
+            _ => self.drop_settings_glass(),
+        }
+    }
+
+    /// Draw Settings' glass for where the window is now: one sheet for the
+    /// whole window (its edges bend what's just outside it) and the sidebar as
+    /// a pane on it (its right edge bends the page beside it).
+    fn render_settings_glass(&mut self) {
+        let Some(s) = &self.settings else { return };
+        let Some(w) = platform::native(s.window()) else { return };
+        let hwnd = w.hwnd();
+        let Some((b, origin, mon)) = &self.settings_backdrop else { return };
+        if unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } != *mon {
+            // moved to another monitor: look at that one
+            Timer::single_shot(Duration::from_millis(0), || {
+                with_app(|a| a.capture_settings_glass());
+            });
+            return;
+        }
+        let mut pt = POINT::default();
+        let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+        let size = s.window().size();
+        let (cw, ch) = (size.width as f32, size.height as f32);
+        let sc = w.scale();
+        let tint = rgb_u32(s.get_glass_tint());
+        let tint_a = if tint & 0xff_ffff == 0xff_ffff { 0.10 } else { 0.30 };
+        let sheet = glass::Pane {
+            x: 0.0,
+            y: 0.0,
+            w: cw,
+            h: ch,
+            r: 0.0,
+            mag: 0.0,
+            bend: 26.0 * sc,
+            band: 56.0 * sc,
+            glow_w: 8.0 * sc,
+            rim_w: 1.6 * sc,
+            tint_a,
+            glow: 0.7,
+        };
+        // the sidebar reaches past the window's left, top and bottom: only its right edge shows
+        let past = 60.0 * sc;
+        let side = glass::Pane {
+            x: -past,
+            y: -past,
+            w: SETTINGS_SIDEBAR * sc + past,
+            h: ch + 2.0 * past,
+            r: 0.0,
+            mag: 0.0,
+            bend: 16.0 * sc,
+            band: 34.0 * sc,
+            glow_w: 5.0 * sc,
+            rim_w: 1.6 * sc,
+            tint_a,
+            glow: 1.0,
+        };
+        let at = ((pt.x - origin.0) as f32, (pt.y - origin.1) as f32);
+        match b.render_panes(size.width as usize, size.height as usize, at, &[sheet, side], tint, false) {
+            Some(o) => {
+                s.set_glass_image(o.image);
+                s.set_glass_shown(true);
+            }
+            None => {
+                // the graphics card stopped: try again (a new device, or Windows' blur)
+                self.drop_settings_glass();
+                Timer::single_shot(Duration::from_millis(100), || {
+                    with_app(|a| a.capture_settings_glass());
+                });
+            }
         }
     }
 
@@ -1855,12 +2057,14 @@ impl App {
             return;
         }
         let (ww, wh) = self.win_size(&self.views[i]);
-        let ours: Vec<HWND> = self.views.iter().map(|v| v.win.hwnd()).collect();
+        let mut ours: Vec<HWND> = self.views.iter().map(|v| v.win.hwnd()).collect();
+        ours.extend(snow::overlays()); // a frozen flake in the glass would look like dirt
         let frost = self.cfg.glass_frost as f32 / 100.0;
+        let gpu = self.cfg.glass_gpu;
         let v = &mut self.views[i];
         let s = v.win.scale();
         let (x, y) = v.win.pos();
-        v.backdrop = glass::capture(x, y, (ww * s).ceil() as i32, (wh * s).ceil() as i32, s, frost, &ours);
+        v.backdrop = glass::capture(x, y, (ww * s).ceil() as i32, (wh * s).ceil() as i32, s, frost, &ours, gpu);
         self.render_glass(i);
     }
 
@@ -1875,12 +2079,17 @@ impl App {
         };
         let s = v.win.scale();
         let r = clamp_safe(v.r.value, 0.0, h / 2.0);
-        let out = b.render(x * s, y * s, w * s, h * s, r * s, s, tint, v.glass_dark);
+        let Some(out) = b.render(x * s, y * s, w * s, h * s, r * s, s, tint, v.glass_dark) else {
+            // the graphics card stopped: the next capture starts over
+            v.backdrop = None;
+            v.island.set_glass_live(false);
+            return;
+        };
         // Dark ink over a bright backdrop, only with clear glass (a color tint
         // keeps white ink); a gap between the two thresholds stops flicker.
         let clear = tint & 0xff_ffff == 0xff_ffff;
         let dark = clear && if v.glass_dark { out.luma > 0.5 } else { out.luma > 0.62 };
-        let out = if dark != v.glass_dark { b.render(x * s, y * s, w * s, h * s, r * s, s, tint, dark) } else { out };
+        let out = if dark != v.glass_dark { b.render(x * s, y * s, w * s, h * s, r * s, s, tint, dark).unwrap_or(out) } else { out };
         v.glass_dark = dark;
         v.island.set_glass_image(out.image);
         v.island.set_glass_live(true);
@@ -1890,7 +2099,7 @@ impl App {
     /// Something changed behind the glass: look again shortly (bursts become one).
     fn backdrop_changed(&mut self) {
         system::backdrop_handled();
-        if !self.glass_live() || self.glass_timer.running() {
+        if !(self.glass_live() || self.settings_glass_live()) || self.glass_timer.running() {
             return;
         }
         self.glass_timer.start(TimerMode::SingleShot, Duration::from_millis(60), || {
@@ -1901,7 +2110,7 @@ impl App {
     /// After a foreground switch: now, and again once the window has animated in.
     fn recapture_glass(&mut self, step: usize) {
         const AFTER_MS: [u64; 2] = [220, 700];
-        if !self.glass_live() {
+        if !(self.glass_live() || self.settings_glass_live()) {
             return;
         }
         if step == 0 {
@@ -2032,6 +2241,16 @@ impl App {
                 self.render_glass(i);
             }
         }
+        // Mochi out of the island moves every display frame (60 a second or
+        // more), in step with its hop, while it walks or hangs from the pointer
+        if self.walk.is_some() {
+            self.taskbar_step();
+            any = true;
+        }
+        if self.held.is_some() {
+            self.hold_follow();
+            any |= self.held.is_some();
+        }
         any
     }
 
@@ -2125,6 +2344,7 @@ impl App {
     /// Copy all shared state into one island (used for new islands).
     fn sync_island(&self, i: usize) {
         let isl = &self.views[i].island;
+        set_wear(&isl.global::<PetWear>(), self.wear(), &self.cfg);
         isl.global::<IslandTheme>().set_look(self.look());
         isl.set_clock_text(self.clock_text().into());
         isl.set_header_clock(self.header_clock(&self.views[i]).into());
@@ -2332,6 +2552,14 @@ impl App {
             || system::cursor_confined()
             || self.views.iter().any(|v| system::fullscreen_on(v.monitor, &ours));
         self.set_game_focus(game);
+        // the taskbar's display: a full-screen program there sends Mochi home
+        let bar = system::taskbar_rect().map(|r| unsafe { MonitorFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }, MONITOR_DEFAULTTONEAREST) });
+        self.bar_covered = bar.is_some_and(|m| system::fullscreen_on(m, &ours));
+        self.pause_snow();
+        if let Some(s) = &self.snow {
+            s.rescan(); // a full-screen program may have just come up
+        }
+        self.update_walk();
     }
 
     fn set_game_focus(&mut self, game: bool) {
@@ -2353,6 +2581,7 @@ impl App {
             }
         }
         self.update_peek(); // Mochi doesn't wander over a game
+        self.update_walk(); // or walk the taskbar
         self.update_zorder_guard();
     }
 
@@ -3400,9 +3629,819 @@ impl App {
             v.suppress_click = false;
             return;
         }
+        if !v.expanded && self.transient == Some(C_SNOW) {
+            // the snow hello: straight to its settings
+            self.transient = None;
+            self.transient_timer.stop();
+            self.retarget();
+            self.open_settings();
+            if let Some(s) = &self.settings {
+                s.set_page(PAGE_SNOW);
+            }
+            return;
+        }
         if !v.expanded {
             self.expand(i);
         }
+    }
+
+    // ---------------- snow ----------------
+
+    /// Snow runs while Settings has it on and hardware acceleration is on (it
+    /// covers whole monitors every frame: only the graphics card does that
+    /// cheaply). It falls in front of windows, and goes behind a program that
+    /// fills a monitor (full screen or borderless), if Settings says so; or it
+    /// stays on the desktop, behind every app. It sleeps on battery saver
+    /// when Islo pauses animations then.
+    fn update_snow(&mut self) {
+        self.update_snow_now();
+        // Mochi dresses for the snow, and may go out in it
+        self.push_wear();
+        self.update_walk();
+    }
+
+    fn update_snow_now(&mut self) {
+        let want = self.cfg.snow && self.cfg.glass_gpu && !self.snow_failed;
+        if !want {
+            self.snow = None; // stops the thread, closes the overlays, frees the card
+            self.snow_paused = None;
+            return;
+        }
+        let opt = snow::Options {
+            amount: self.cfg.snow_amount,
+            wind: self.cfg.snow_wind,
+            speed: self.cfg.snow_speed,
+            taskbar: self.cfg.snow_taskbar,
+            windows: self.cfg.snow_windows,
+            icons: self.cfg.snow_icons,
+            sweep: self.cfg.snow_sweep,
+            desktop: self.cfg.snow_where == 1,
+            fullscreen: self.cfg.snow_fullscreen,
+            focus: self.cfg.snow_focus,
+            max_clear: self.cfg.snow_max_clear,
+        };
+        match &self.snow {
+            Some(s) => s.set_options(opt),
+            None => {
+                let paused = self.snow_should_pause();
+                self.snow_paused = Some(paused);
+                self.snow = Some(snow::Snow::start(opt, paused, |e| post(move |a| a.on_snow(e))));
+                return;
+            }
+        }
+        self.pause_snow();
+    }
+
+    /// The snow thread hides the snow behind full-screen and borderless
+    /// windows itself, monitor by monitor (exclusive full-screen games too:
+    /// they cover their monitor), so the other monitors keep snowing. Islo
+    /// puts all of it to sleep only for battery saver and presentation mode.
+    fn snow_should_pause(&self) -> bool {
+        (self.cfg.saver_pause && self.battery.saver) || (self.cfg.snow_fullscreen && system::presentation_mode())
+    }
+
+    /// Tell the snow thread to sleep or wake (only when that changes).
+    fn pause_snow(&mut self) {
+        let Some(s) = &self.snow else { return };
+        let p = self.snow_should_pause();
+        if self.snow_paused != Some(p) {
+            self.snow_paused = Some(p);
+            s.pause(p);
+        }
+        self.update_walk();
+    }
+
+    // ---------------- Mochi's wardrobe ----------------
+
+    /// What Mochi wears now: its outfit, unless it only dresses for the snow
+    /// and none is falling.
+    fn wear(&self) -> (i32, i32, i32, i32) {
+        let c = &self.cfg;
+        let dressed = c.pet && (!c.pet_dress_snow || (c.snow && self.snow.is_some()));
+        if dressed { (c.pet_hat, c.pet_neck, c.pet_coat, c.pet_feet) } else { (0, 0, 0, 0) }
+    }
+
+    fn push_wear(&self) {
+        let w = self.wear();
+        self.each(|isl| set_wear(&isl.global::<PetWear>(), w, &self.cfg));
+    }
+
+    // ---------------- taskbar walk ----------------
+    //
+    // While it snows and the taskbar has a drift, now and then Mochi climbs out
+    // of the island in its winter clothes and walks the drift from one end of
+    // the taskbar to the other, leaving footprints, stopping once to watch a
+    // flake. It's a small window of its own (only while it walks), moved a
+    // few times a frame's worth; the snow thread says where the drift's top is.
+
+    /// Could Mochi go out on the taskbar now?
+    fn walk_ok(&self) -> bool {
+        let c = &self.cfg;
+        c.pet && c.pet_walk && !(c.saver_pause && self.battery.saver) && !self.bar_covered
+            && !self.game_focus && !self.reduce_motion() && self.away.is_none() && self.visitor.is_none()
+            && !self.hidden_user && system::taskbar_edge() == Some(Edge::Bottom)
+    }
+
+    /// Keep the next walk scheduled while one could happen (and end one that can't go on).
+    fn update_walk(&mut self) {
+        // (the decorations hang on the same things: snow, the taskbar, a game in front)
+        self.update_decor();
+        if let Some(w) = &self.walk {
+            let ok = if w.manual { self.manual_walk_ok() } else { self.walk_ok() };
+            if !ok {
+                self.end_walk();
+            }
+            return;
+        }
+        if self.held.is_some() {
+            return; // in your hand
+        }
+        if !self.walk_ok() {
+            self.walk_timer.stop();
+            return;
+        }
+        if self.walk_timer.running() {
+            return;
+        }
+        // minutes between walks: rarely, sometimes, often
+        const MINUTES: [(u64, u64); 3] = [(15, 25), (6, 10), (2, 4)];
+        let (lo, hi) = MINUTES[self.cfg.pet_walk_often.clamp(0, 2) as usize];
+        let mut ms = self.rand_range(lo * 60_000, hi * 60_000);
+        if cfg!(debug_assertions) && std::env::var_os("ISLO_WALK_SOON").is_some() {
+            ms = 6_000; // dev: see a walk right away
+        }
+        self.walk_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), || {
+            with_app(|a| a.start_walk());
+        });
+    }
+
+    fn start_walk(&mut self) {
+        let busy = self.peek.is_some() || self.carrying || self.held.is_some() || self.views.iter().any(|v| v.expanded);
+        let Some(bar) = system::taskbar_rect().filter(|_| self.walk_ok() && !busy) else {
+            // not now: try again later
+            self.update_walk();
+            return;
+        };
+        let (left, right) = (bar.left as f32, bar.right as f32);
+        let mon = unsafe { MonitorFromPoint(POINT { x: (bar.left + bar.right) / 2, y: bar.top }, MONITOR_DEFAULTTONEAREST) };
+        let scale = system::monitor_scale(mon);
+        if right - left < 300.0 * scale {
+            self.update_walk(); // too short a taskbar to walk
+            return;
+        }
+        let Some((win, native)) = self.make_walker(scale) else { return };
+        let dir = if self.rand() % 2 == 0 { 1.0 } else { -1.0 };
+        let from = if dir > 0.0 { left + 24.0 * scale } else { right - 24.0 * scale };
+        // on the drift when it snows, else on the taskbar's top edge
+        let top = snow::drift_at(from).map(|d| d.0).unwrap_or(bar.top as f32);
+        self.begin_walk(win, native, from, top + 2.0 * scale, Some(dir), false);
+    }
+
+    /// A window for Mochi out of the island (walking, or carried), dressed and colored.
+    fn make_walker(&self, scale: f32) -> Option<(PetWalker, Rc<WinWindow>)> {
+        platform::set_next_kind(Kind::Island);
+        let win = PetWalker::new().ok()?;
+        let native = platform::native(win.window())?;
+        native.set_scales(scale, 1.0);
+        // the pointer is only over it on Mochi (clicks pass its empty pixels): a hand, to pick it up
+        native.set_cursor(platform::Pointer::Grab);
+        let (head, eyes, _, ring) = pet::colors(self.cfg.pet_body, self.cfg.pet_eyes);
+        win.set_head(rgb(head));
+        win.set_eyes(rgb(eyes));
+        win.set_eye_ring(ring.map(rgb).unwrap_or(slint::Color::from_argb_u8(0, 0, 0, 0)));
+        win.set_reduce_motion(self.reduce_motion());
+        set_wear(&win.global::<PetWear>(), self.wear(), &self.cfg);
+        win.on_clicked(|| {
+            with_app(|a| a.walk_hop());
+        });
+        win.on_grabbed(|| {
+            with_app(|a| a.walker_grabbed());
+        });
+        Some((win, native))
+    }
+
+    /// Mochi starts along the taskbar at x, its boots at y (screen px; it
+    /// drops onto the drift from there). `dir` None: toward the farther end.
+    /// `manual`: put there by hand, so it walks even without snow.
+    fn begin_walk(&mut self, win: PetWalker, native: Rc<WinWindow>, x: f32, y: f32, dir: Option<f32>, manual: bool) {
+        let Some(bar) = system::taskbar_rect() else {
+            let _ = win.hide();
+            platform::forget(win.window());
+            return;
+        };
+        let scale = native.scale();
+        let edge = 24.0 * scale;
+        let (left, right) = (bar.left as f32 + edge, bar.right as f32 - edge);
+        let x = x.clamp(left, right);
+        let dir = dir.unwrap_or(if x - left > right - x { -1.0 } else { 1.0 });
+        let end = if dir > 0.0 { right } else { left };
+        let play = 0.3 + (self.rand() % 40) as f32 / 100.0;
+        win.set_dir(dir);
+        win.set_held(false);
+        win.set_walking(true);
+        win.set_face(0);
+        win.set_look_up(0.0);
+        self.walk = Some(Walk {
+            win,
+            native,
+            scale,
+            x,
+            y,
+            dir,
+            end,
+            play_at: x + (end - x) * play,
+            played: false,
+            still_until: None,
+            last: Instant::now(),
+            step_left: 0.0,
+            left_foot: false,
+            // Mochi's boots reach a little lower than its body
+            feet_gap: if self.wear().3 != 0 { 2.9 } else { 6.4 },
+            seen: Vec::new(),
+            manual,
+            bar_top: bar.top as f32,
+        });
+        self.place_walker();
+        if let Some(w) = &self.walk {
+            let _ = w.win.show();
+            system::raise_topmost(w.native.hwnd());
+        }
+        self.raise_islands();
+        // Mochi's out: its spots in the pill and the Pet tab stay empty
+        self.each(|isl| isl.set_pet_out(true));
+        // (its steps run in `frame`, every display frame)
+    }
+
+    /// Put on the taskbar by hand: fine unless a game is in front or Islo's hidden.
+    fn manual_walk_ok(&self) -> bool {
+        self.cfg.pet && !self.game_focus && !self.bar_covered && !self.hidden_user && system::taskbar_edge() == Some(Edge::Bottom)
+    }
+
+    fn taskbar_step(&mut self) {
+        let ok = match &self.walk {
+            Some(w) if w.manual => self.manual_walk_ok(),
+            Some(_) => self.walk_ok(),
+            None => return,
+        };
+        if !ok {
+            self.end_walk();
+            return;
+        }
+        let spots = self.decor_spots();
+        let Some(w) = self.walk.as_mut() else { return };
+        let now = Instant::now();
+        let dt = (now - w.last).as_secs_f32().min(0.1);
+        w.last = now;
+        let still = w.still_until.is_some_and(|t| now < t);
+        if !still && w.still_until.is_some() {
+            w.still_until = None;
+            w.win.set_look_up(0.0);
+            w.win.set_walking(true);
+        }
+        let mut print = None;
+        if !still {
+            // a slow hop: about 34 px a second
+            let dx = w.dir * 34.0 * w.scale * dt;
+            w.x += dx;
+            w.step_left -= dx.abs();
+            if w.step_left <= 0.0 {
+                w.step_left += 11.0 * w.scale;
+                w.left_foot = !w.left_foot;
+                print = Some(w.x + if w.left_foot { -4.0 } else { 4.0 } * w.scale);
+            }
+            // the decorations on the way: a look at each, a hop over the gifts
+            for &(k, cx, half) in &spots {
+                if w.seen.contains(&k) {
+                    continue;
+                }
+                let ahead = (cx - w.x) * w.dir; // to its middle, along the way
+                if k == 2 {
+                    if ahead < half + 14.0 * w.scale && ahead > -half {
+                        w.seen.push(k);
+                        w.win.set_jump(1.0);
+                        Timer::single_shot(Duration::from_millis(150), || {
+                            with_app(|a| {
+                                if let Some(w) = &a.walk {
+                                    w.win.set_jump(0.0);
+                                }
+                            });
+                        });
+                    }
+                } else if ahead > 0.0 && ahead < half + 8.0 * w.scale {
+                    w.seen.push(k);
+                    w.still_until = Some(now + Duration::from_millis(1600));
+                    w.win.set_walking(false);
+                    w.win.set_look_up(if k == 0 { 0.6 } else { 0.3 }); // up at the tree's star
+                    break;
+                }
+            }
+            if !w.played && (w.x - w.play_at) * w.dir >= 0.0 {
+                // stop to watch a flake drift down
+                w.played = true;
+                w.still_until = Some(now + Duration::from_millis(2600));
+                w.win.set_walking(false);
+                w.win.set_look_up(1.0);
+            }
+        }
+        // on the drift when there's snow (boot prints), else on the taskbar's top edge
+        let drift = snow::drift_at(w.x);
+        let top = drift.map(|d| d.0).unwrap_or(w.bar_top);
+        if drift.is_none() {
+            print = None; // no snow, no footprints
+        }
+        // boots sink a little into the snow
+        let target = top + 2.0 * w.scale;
+        w.y += (target - w.y) * (1.0 - (-dt * 12.0).exp());
+        let done = (w.end - w.x) * w.dir <= 0.0;
+        if let (Some(x), Some(s)) = (print, &self.snow) {
+            s.footprint(x, top);
+        }
+        self.place_walker();
+        if done {
+            self.end_walk();
+        }
+    }
+
+    // ---------------- winter decorations on the taskbar ----------------
+
+    /// Are the decorations meant to be up now (by the settings and the calendar)?
+    fn decor_season(&self) -> bool {
+        match self.cfg.decor_when {
+            0 => self.snow.is_some() && self.snow_paused != Some(true),
+            1 => decor::december(),
+            _ => true,
+        }
+    }
+
+    /// Put the decorations on the taskbar's top edge, follow the taskbar, or
+    /// take them down. Cheap when nothing changed (one look at the taskbar).
+    fn update_decor(&mut self) {
+        let c = &self.cfg;
+        // while they could be up, look again now and then: the taskbar can move
+        // or change size, and December comes and goes
+        if c.decor && !self.decor_timer.running() {
+            self.decor_timer.start(TimerMode::Repeated, Duration::from_secs(2), || {
+                with_app(|a| a.update_decor());
+            });
+        } else if !c.decor {
+            self.decor_timer.stop();
+        }
+        let layout = decor::Layout::parse(&c.decor_items);
+        let up = c.decor
+            && (layout.lights || !layout.pieces.is_empty())
+            && self.decor_season()
+            && !self.bar_covered
+            && !self.game_focus
+            && !self.hidden_user
+            && system::taskbar_edge() == Some(Edge::Bottom);
+        let Some(bar) = system::taskbar_rect().filter(|_| up) else {
+            self.take_down_decor();
+            return;
+        };
+        let mon = unsafe { MonitorFromPoint(POINT { x: (bar.left + bar.right) / 2, y: bar.top }, MONITOR_DEFAULTTONEAREST) };
+        let scale = system::monitor_scale(mon);
+        let twinkle = c.decor_twinkle && !self.reduce_motion();
+        let size = c.decor_size;
+        let key = format!("{},{},{},{} {scale} {} {size} {twinkle}", bar.left, bar.top, bar.right, bar.bottom, c.decor_items);
+        if self.decor.as_ref().is_some_and(|d| d.key == key) {
+            return;
+        }
+        let fresh = self.decor.is_none();
+        if fresh {
+            platform::set_next_kind(Kind::Island);
+            let Ok(win) = DecorBar::new() else { return };
+            let Some(native) = platform::native(win.window()) else { return };
+            // (clicks pass through its empty pixels, so the pointer is only ever
+            // over it on a piece: the hand says it can be dragged)
+            native.set_cursor(platform::Pointer::Grab);
+            win.on_moved(|k, left| {
+                with_app(|a| a.decor_moved(k.max(0) as usize, left));
+            });
+            self.decor = Some(Decor { win, native, key: String::new() });
+        }
+        let Some(d) = self.decor.as_mut() else { return };
+        d.native.set_scales(scale, 1.0);
+        let (w_px, h_px) = (bar.right - bar.left, (decor::BAR_H * scale).round() as i32);
+        let width = w_px as f32 / scale;
+        let lefts = decor::lefts(&layout, width, size);
+        let pieces: Vec<DecorPiece> = lefts.iter().map(|&(k, x)| DecorPiece { kind: k as i32, x }).collect();
+        d.win.set_pieces(ModelRc::new(VecModel::from(pieces)));
+        d.win.set_heights(ModelRc::new(VecModel::from(decor::heights(size))));
+        d.win.set_lights(layout.lights);
+        let lh = decor::lights_h(size);
+        d.win.set_lights_h(lh);
+        let (wire, bulbs) = decor::lights(width, lh);
+        d.win.set_wire(wire.into());
+        let bulbs: Vec<DecorBulb> = bulbs.into_iter().map(|(x, y, c)| DecorBulb { x, y, color: rgb(c) }).collect();
+        d.win.set_bulbs(ModelRc::new(VecModel::from(bulbs)));
+        d.win.global::<DecorTick>().set_twinkle(twinkle);
+        // standing on the taskbar's top edge (their feet just over it)
+        let bottom = bar.top + (2.0 * scale).round() as i32;
+        d.native.place(bar.left, bottom - h_px, w_px as u32, h_px as u32);
+        d.win.window().request_redraw();
+        d.key = key;
+        // the snow settles on them, along each one's outline
+        let shapes = lefts
+            .iter()
+            .map(|&(k, x)| {
+                let (w, h) = decor::size(k, size);
+                let (wp, hp) = ((w * scale).round() as i32, (h * scale).round() as i32);
+                let left = bar.left + (x * scale).round() as i32;
+                let r = RECT { left, top: bottom - hp, right: left + wp, bottom };
+                (r, decor::edge(k, wp.max(1) as usize, hp.max(1) as usize))
+            })
+            .collect();
+        snow::set_decor(shapes);
+        if fresh {
+            let _ = d.win.show();
+            system::raise_topmost(d.native.hwnd());
+            // Mochi and the island stay in front of them
+            if let Some(w) = &self.walk {
+                system::raise_topmost(w.native.hwnd());
+            }
+            self.raise_islands();
+        }
+        // the lights twinkle a few times a second (no more: it's a quiet thing)
+        if twinkle && !self.decor_tick.running() {
+            self.decor_tick.start(TimerMode::Repeated, Duration::from_millis(140), || {
+                with_app(|a| {
+                    if let Some(d) = &a.decor {
+                        let t = d.win.global::<DecorTick>();
+                        t.set_tick((t.get_tick() + 1) % 3600);
+                    }
+                });
+            });
+        } else if !twinkle {
+            self.decor_tick.stop();
+        }
+    }
+
+    /// A decoration dragged along the taskbar: it stays there (saved), and
+    /// Settings shows it there too.
+    fn decor_moved(&mut self, kind: usize, left: f32) {
+        let Some(bar) = system::taskbar_rect() else { return };
+        let mon = unsafe { MonitorFromPoint(POINT { x: (bar.left + bar.right) / 2, y: bar.top }, MONITOR_DEFAULTTONEAREST) };
+        let width = (bar.right - bar.left) as f32 / system::monitor_scale(mon);
+        let (w, _) = decor::size(kind, self.cfg.decor_size);
+        let mut l = decor::Layout::parse(&self.cfg.decor_items);
+        l.place(kind, (left + w / 2.0) / width.max(1.0));
+        self.cfg.decor_items = l.to_config();
+        self.cfg.save();
+        if let Some(s) = &self.settings {
+            s.set_decor_at(decor_model(&l));
+        }
+        self.update_decor();
+    }
+
+    fn take_down_decor(&mut self) {
+        if let Some(d) = self.decor.take() {
+            let _ = d.win.hide();
+            platform::forget(d.win.window());
+            snow::set_decor(Vec::new());
+        }
+        self.decor_tick.stop();
+    }
+
+    /// Where the decorations stand for Mochi's walk: each one's kind, middle
+    /// and half width (screen px). Empty while they're down or Mochi passes them by.
+    fn decor_spots(&self) -> Vec<(usize, f32, f32)> {
+        let c = &self.cfg;
+        let (Some(_), Some(bar)) = (&self.decor, system::taskbar_rect()) else { return Vec::new() };
+        if !c.decor_mochi {
+            return Vec::new();
+        }
+        let mon = unsafe { MonitorFromPoint(POINT { x: (bar.left + bar.right) / 2, y: bar.top }, MONITOR_DEFAULTTONEAREST) };
+        let scale = system::monitor_scale(mon);
+        let width = (bar.right - bar.left) as f32 / scale;
+        let layout = decor::Layout::parse(&c.decor_items);
+        decor::lefts(&layout, width, c.decor_size)
+            .into_iter()
+            .map(|(k, x)| {
+                let (w, _) = decor::size(k, c.decor_size);
+                (k, bar.left as f32 + (x + w / 2.0) * scale, w / 2.0 * scale)
+            })
+            .collect()
+    }
+
+    /// Put the walker window where Mochi is: its boots at `y`.
+    fn place_walker(&self) {
+        let Some(w) = &self.walk else { return };
+        let (pw, ph) = ((56.0 * w.scale).round(), (64.0 * w.scale).round());
+        let x = (w.x - pw / 2.0).round() as i32;
+        let y = (w.y + w.feet_gap * w.scale - ph).round() as i32;
+        w.native.place(x, y, pw as u32, ph as u32);
+        w.win.window().request_redraw();
+    }
+
+    /// Clicked on the taskbar: a little hop.
+    fn walk_hop(&mut self) {
+        let Some(w) = &mut self.walk else { return };
+        w.win.set_jump(1.0);
+        w.win.set_walking(false);
+        w.still_until = Some(Instant::now() + Duration::from_millis(700));
+        Timer::single_shot(Duration::from_millis(150), || {
+            with_app(|a| {
+                if let Some(w) = &a.walk {
+                    w.win.set_jump(0.0);
+                }
+            });
+        });
+    }
+
+    /// Picked up off the taskbar: it hangs from the pointer until you let go.
+    fn walker_grabbed(&mut self) {
+        if self.held.is_some() || !self.cfg.pet_touch {
+            return;
+        }
+        let Some(w) = self.walk.take() else { return };
+        self.start_hold(w.win, w.native);
+    }
+
+    /// Mochi in hand: follow the pointer over the whole screen until the button's up.
+    fn start_hold(&mut self, win: PetWalker, native: Rc<WinWindow>) {
+        win.set_walking(false);
+        win.set_held(true);
+        win.set_look_up(0.0);
+        self.held = Some(Held { win, native });
+        self.place_held();
+        if let Some(h) = &self.held {
+            let _ = h.win.show();
+            system::raise_topmost(h.native.hwnd());
+        }
+        self.each(|isl| isl.set_pet_out(true));
+        // (it follows the pointer in `frame`, every display frame)
+    }
+
+    fn hold_follow(&mut self) {
+        if self.held.is_none() {
+            return;
+        }
+        if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0 {
+            self.place_held();
+        } else {
+            self.screen_drop();
+        }
+    }
+
+    /// The held window under the pointer: Mochi hangs from it by its ears.
+    fn place_held(&self) {
+        let Some(h) = &self.held else { return };
+        let pt = cursor();
+        // the display it's over sets its size
+        let s = system::monitor_scale(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) });
+        if (s - h.native.scale()).abs() > 0.01 {
+            h.native.set_scales(s, 1.0);
+        }
+        let (pw, ph) = ((56.0 * s).round(), (64.0 * s).round());
+        h.native.place(pt.x - (pw / 2.0) as i32, pt.y - (26.0 * s).round() as i32, pw as u32, ph as u32);
+        h.win.window().request_redraw();
+    }
+
+    /// Let go anywhere on the screen: Mochi lands on the nearest island, or on
+    /// the taskbar if that's nearer (and walks along it from there).
+    fn screen_drop(&mut self) {
+        let Some(h) = self.held.take() else { return };
+        let pt = cursor();
+        let (cx, cy) = (pt.x as f32, pt.y as f32);
+        // the nearest island's pill (screen px)
+        let mut near: Option<(usize, f32)> = None;
+        for (j, v) in self.views.iter().enumerate() {
+            if !v.shown {
+                continue;
+            }
+            let (px, py, w, hh) = self.pill_rect(v);
+            let s = v.win.scale();
+            let (wx, wy) = v.win.pos();
+            let (l, t) = (wx as f32 + px * s, wy as f32 + py * s);
+            let d = rect_dist(cx, cy, l, t, l + w * s, t + hh * s);
+            if near.is_none_or(|(_, best)| d < best) {
+                near = Some((j, d));
+            }
+        }
+        // the taskbar's top edge
+        let bar = if system::taskbar_edge() == Some(Edge::Bottom) { system::taskbar_rect() } else { None };
+        let bar_d = bar.map(|r| rect_dist(cx, cy, r.left as f32, r.top as f32, r.right as f32, r.top as f32));
+        let to_bar = match (bar_d, near) {
+            (Some(b), Some((_, i))) => b < i,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let from_peek = self.carrying;
+        if to_bar && self.manual_walk_ok() {
+            if from_peek {
+                self.put_away_peek();
+            }
+            h.win.set_held(false);
+            // it lets go just below the pointer and drops onto the taskbar
+            let s = h.native.scale();
+            self.begin_walk(h.win, h.native, cx, cy + 12.0 * s, None, true);
+            return;
+        }
+        // into the island
+        let _ = h.win.hide();
+        platform::forget(h.win.window());
+        let Some((j, _)) = near else {
+            if from_peek {
+                self.put_away_peek();
+            }
+            self.each(|isl| isl.set_pet_out(false));
+            self.update_walk();
+            return;
+        };
+        if self.peek != Some(j) {
+            // it was on the taskbar, or held from another display's island
+            if from_peek {
+                self.put_away_peek();
+            }
+            if !self.lift_pet(j) {
+                self.each(|isl| isl.set_pet_out(false));
+                self.update_walk();
+                return;
+            }
+        }
+        self.carrying = true;
+        let v = &self.views[j];
+        let s = v.win.scale();
+        let (wx, wy) = v.win.pos();
+        let (ww, wh) = self.win_size(v);
+        let x = clamp_safe((cx - wx as f32) / s, 0.0, ww);
+        let y = clamp_safe((cy - wy as f32) / s, 0.0, wh);
+        v.island.set_peek_away(false);
+        self.land_peek(j, x, y);
+        self.update_walk();
+    }
+
+    /// The peeking Mochi is gone at once (it was carried off to the taskbar).
+    fn put_away_peek(&mut self) {
+        self.carrying = false;
+        self.carry_watch.stop();
+        self.peek_step.stop();
+        self.set_act(-1, false);
+        if let Some(i) = self.peek.take() {
+            if let Some(v) = self.views.get(i) {
+                let isl = &v.island;
+                isl.set_peek_free(false);
+                isl.set_peek_away(false);
+                isl.set_peek_out(false);
+                isl.set_peek_side(0);
+                isl.global::<PetSkin>().set_jolt(0.0);
+            }
+        }
+        self.update_pointer_watch();
+        self.update_pet_anim();
+    }
+
+    /// Back in the island.
+    fn end_walk(&mut self) {
+        if let Some(w) = self.walk.take() {
+            let _ = w.win.hide();
+            platform::forget(w.win.window());
+        }
+        if !self.carrying {
+            self.each(|isl| isl.set_pet_out(false));
+        }
+        self.update_peek();
+        self.update_walk();
+    }
+
+    fn on_snow(&mut self, e: snow::Event) {
+        match e {
+            // the overlays just came up on top: Mochi (if out) and the island go back over them
+            snow::Event::Ready => {
+                if let Some(d) = &self.decor {
+                    system::raise_topmost(d.native.hwnd());
+                }
+                if let Some(w) = &self.walk {
+                    system::raise_topmost(w.native.hwnd());
+                }
+                self.raise_islands();
+            }
+            snow::Event::Failed => {
+                self.snow = None;
+                self.snow_paused = None;
+                self.snow_failed = true;
+                self.push_wear();
+                self.update_walk();
+                self.each(|isl| {
+                    isl.set_error_title("No snow".into());
+                    isl.set_error_text("Graphics card".into());
+                });
+                self.show_transient(C_ERROR, 3000);
+            }
+        }
+    }
+
+    fn snow_needs_gpu(&mut self) {
+        self.each(|isl| {
+            isl.set_error_title("Snow".into());
+            isl.set_error_text("Needs acceleration".into());
+        });
+        self.show_transient(C_ERROR, 3000);
+    }
+
+    // ---------------- "What's new" tour ----------------
+
+    /// Once per version: the tour of what's new, when Islo is up and nothing's
+    /// in the way. Seen once (finished or skipped), it doesn't come back; Settings
+    /// › About shows it again.
+    fn tour_check(&mut self) {
+        if self.cfg.tour_seen == TOUR {
+            self.snow_hello();
+            return;
+        }
+        if !self.any_shown() || self.game_focus || self.hidden_user || self.views.iter().any(|v| v.expanded) {
+            // busy right now: a little later
+            Timer::single_shot(Duration::from_secs(20), || {
+                with_app(|a| a.tour_check());
+            });
+            return;
+        }
+        // (saved now: skipped or not, it's been shown; it tells you about snow too)
+        self.cfg.tour_seen = TOUR.into();
+        self.cfg.snow_intro = true;
+        self.cfg.save();
+        self.show_tour();
+    }
+
+    /// The tour: a small card under the island, on the island's monitor.
+    fn show_tour(&mut self) {
+        if self.tour.is_some() {
+            return;
+        }
+        platform::set_next_kind(Kind::Island);
+        let Ok(win) = WhatsNew::new() else { return };
+        let Some(native) = platform::native(win.window()) else { return };
+        let mon = self.views.first().map(|v| v.monitor).unwrap_or_else(system::primary_monitor);
+        let scale = system::monitor_scale(mon);
+        native.set_scales(scale, 1.0);
+        win.set_reduce_motion(self.reduce_motion());
+        win.set_version(TOUR.into());
+        // Mochi in its outfit, whatever the weather
+        let c = &self.cfg;
+        set_wear(&win.global::<PetWear>(), (c.pet_hat, c.pet_neck, c.pet_coat, c.pet_feet), c);
+        win.on_skip(|| {
+            with_app(|a| a.close_tour());
+        });
+        win.on_done(|| {
+            with_app(|a| a.close_tour());
+        });
+        win.on_open_snow(|| {
+            with_app(|a| {
+                a.close_tour();
+                a.open_settings();
+                if let Some(s) = &a.settings {
+                    s.set_page(PAGE_SNOW);
+                }
+            });
+        });
+        // under the island (over it when the island is at the bottom)
+        let work = system::monitor_work_rect(mon);
+        let (w, h) = ((380.0 * scale).round() as i32, (372.0 * scale).round() as i32);
+        let x = (work.left + work.right - w) / 2;
+        let gap = (64.0 * scale).round() as i32;
+        let y = if self.cfg.edge == Edge::Bottom { work.bottom - h - gap } else { work.top + gap };
+        native.place(x, y, w as u32, h as u32);
+        let _ = win.show();
+        system::raise_topmost(native.hwnd());
+        self.tour = Some((win, native));
+        // its pictures move a little (falling flakes, a hop, a blinking caret)
+        if !self.reduce_motion() {
+            self.tour_tick.start(TimerMode::Repeated, Duration::from_millis(120), || {
+                with_app(|a| {
+                    if let Some((w, _)) = &a.tour {
+                        let t = w.global::<DecorTick>();
+                        t.set_tick((t.get_tick() + 1) % 3600);
+                    }
+                });
+            });
+        }
+    }
+
+    fn close_tour(&mut self) {
+        self.tour_tick.stop();
+        if let Some((w, _)) = self.tour.take() {
+            let _ = w.hide();
+            platform::forget(w.window());
+        }
+    }
+
+    /// Once: the island says there's snow now (a click opens its settings).
+    fn snow_hello(&mut self) {
+        if self.cfg.snow_intro {
+            return;
+        }
+        if !self.any_shown() || self.game_focus || self.transient.is_some() || self.views.iter().any(|v| v.expanded) {
+            // busy right now: a little later
+            Timer::single_shot(Duration::from_secs(20), || {
+                with_app(|a| a.snow_hello());
+            });
+            return;
+        }
+        self.cfg.snow_intro = true;
+        self.cfg.save();
+        let text = if self.cfg.snow { "On" } else { "New · click" };
+        self.each(|isl| isl.set_snow_text(text.into()));
+        self.show_transient(C_SNOW, 8000);
     }
 
     // ---------------- HUD & transient states ----------------
@@ -3581,25 +4620,23 @@ impl App {
     fn media_panel_h(&self) -> f32 {
         let lift = if self.media.as_ref().is_some_and(|m| m.info.timeline.is_some()) { 0.0 } else { 22.0 };
         let soft = matches!(self.look(), 3 | 4);
-        let has_volume = self.media.as_ref().is_some_and(|m| m.info.volume.is_some());
         if !soft {
             return 130.0 - lift + self.media_list_h();
         }
         let tile_bottom = 90.0 - lift + 6.0 + 40.0 + 12.0;
-        if !has_volume && self.media_list.is_empty() {
+        if self.media_list.is_empty() {
             tile_bottom - 8.0
         } else {
             tile_bottom + 2.0 + self.media_list_h()
         }
     }
 
+    /// The other media under the player (its volume sits beside the controls).
     fn media_list_h(&self) -> f32 {
-        let volume = if self.media.as_ref().is_some_and(|m| m.info.volume.is_some()) { 30.0 } else { 0.0 };
-        volume
-            + match self.media_list.len() {
-                0 => 0.0,
-                n => 8.0 + n.min(2) as f32 * 44.0,
-            }
+        match self.media_list.len() {
+            0 => 0.0,
+            n => 8.0 + n.min(2) as f32 * 44.0,
+        }
     }
 
     // ---------------- lyrics ----------------
@@ -3802,6 +4839,7 @@ impl App {
         if b.saver != old.saver {
             self.update_wave();
             self.push_look(); // battery saver: still glass
+            self.pause_snow();
         }
         if !show || initial {
             self.retarget();
@@ -3958,6 +4996,8 @@ impl App {
         let glass = self.settings_glass();
         s.set_glass_ui(glass);
         s.set_soft_ui(!glass && s.get_look() == 2);
+        // just picked Liquid Glass (not saved yet): say what it costs
+        s.set_glass_warn(s.get_look() == 1 && self.cfg.look != 1);
         // the tint as accent; one too dark to see on the dark window falls back to white
         let t = rgb_u32(s.get_glass_tint());
         let l = (0.2126 * ((t >> 16) & 0xff) as f32 + 0.7152 * ((t >> 8) & 0xff) as f32 + 0.0722 * (t & 0xff) as f32) / 255.0;
@@ -3966,6 +5006,7 @@ impl App {
         s.set_on_accent(rgb(if accent == 0xffffff || l > 0.6 { 0x000000 } else { 0xffffff }));
         if let Some(w) = platform::native(s.window()) {
             system::set_dark_title_bar(w.hwnd(), dark);
+            system::set_glass_backdrop(w.hwnd(), glass);
         }
     }
 
@@ -3975,6 +5016,16 @@ impl App {
             let Ok(s) = SettingsWindow::new() else { return };
             s.on_changed(|key| {
                 with_app(|a| a.settings_edit(key.as_str()));
+            });
+            // a decoration put up (in a free spot) or taken away
+            s.on_decor_toggle(|k| {
+                with_app(|a| {
+                    let Some(s) = &a.settings else { return };
+                    let mut l = decor_layout(s);
+                    l.toggle(k.max(0) as usize);
+                    s.set_decor_at(decor_model(&l));
+                    a.settings_edit("decor_items");
+                });
             });
             s.on_save_changes(|| {
                 with_app(|a| a.save_settings());
@@ -4009,6 +5060,9 @@ impl App {
                 with_app(|a| a.install_update());
             });
             s.on_open_releases(|| system::open_path(std::path::Path::new(&update::releases_page())));
+            s.on_show_tour(|| {
+                with_app(|a| a.show_tour());
+            });
             s.on_set_up_notifications(|| {
                 with_app(|a| a.set_up_notifications());
             });
@@ -4049,6 +5103,7 @@ impl App {
         update_memory_text(s);
         let _ = s.show();
         self.style_settings();
+        self.update_glass();
         self.mem_timer.start(TimerMode::Repeated, Duration::from_secs(2), || {
             with_app(|a| {
                 if let Some(s) = &a.settings {
@@ -4067,6 +5122,7 @@ impl App {
                     let _ = s.hide();
                     platform::forget(s.window());
                 }
+                a.update_glass(); // lets the graphics card go if nothing else uses it
             });
         });
     }
@@ -4131,6 +5187,10 @@ impl App {
             // this window previews its theme right away
             self.style_settings();
         }
+        if matches!(key, "look" | "tint" | "glasswin" | "glasslive" | "glasssaver" | "gpu" | "defaults") {
+            // and its glass: live, or Windows' blur
+            self.update_glass();
+        }
     }
 
     /// Save: take everything from the window, write islo.ini, check it, apply.
@@ -4160,7 +5220,18 @@ impl App {
                 s.set_save_msg(e.as_str().into());
             }
         }
+        if self.cfg.snow != old.snow || self.cfg.glass_gpu != old.glass_gpu {
+            self.snow_failed = false; // a new try
+        }
         self.apply_changes(&old);
+        if self.cfg.snow && !old.snow {
+            if self.cfg.glass_gpu {
+                self.each(|isl| isl.set_snow_text("On".into()));
+                self.show_transient(C_SNOW, 2500);
+            } else {
+                self.snow_needs_gpu();
+            }
+        }
         if closing && result.is_ok() {
             self.close_settings();
         }
@@ -4176,6 +5247,7 @@ impl App {
         s.set_save_msg("".into());
         self.push_settings();
         self.style_settings();
+        self.update_glass();
         if closing {
             self.close_settings();
         }
@@ -4519,6 +5591,7 @@ impl App {
         self.update_timer_ui();
         self.on_power(true);
         self.check_fullscreen();
+        self.update_snow();
         self.retarget();
     }
 
@@ -4716,6 +5789,15 @@ fn quit() {
 
 /// The clock text for `room` px of the open header: the longest form of the
 /// chosen setting that fits ("Wed 28 Oct" loses its weekday first).
+/// Room for the clock in the open island's header (logical px): what the tab
+/// chips, the battery ring, pin and settings leave.
+fn header_clock_room(panels: usize, ring: bool) -> f32 {
+    let tabs = if panels > 1 { panels as f32 * 30.0 } else { 0.0 };
+    let ring = if ring { 26.0 } else { 0.0 };
+    // pin and settings (30 px each) and the 8 px between them and the clock
+    EXPANDED_W - 2.0 * PAD - tabs - ring - 2.0 * 30.0 - 8.0 - 8.0
+}
+
 fn fit_clock(clock: i32, time: &str, date: &str, room: f32) -> String {
     let width = |t: &str| t.chars().count() as f32 * 6.2 + 4.0;
     let short_date = date.split_once(' ').map_or(date, |(_, rest)| rest);
@@ -4725,6 +5807,28 @@ fn fit_clock(clock: i32, time: &str, date: &str, room: f32) -> String {
         _ => vec![format!("{time} · {date}"), format!("{time} · {short_date}"), time.to_string()],
     };
     tries.into_iter().find(|t| width(t) <= room).unwrap_or_default()
+}
+
+/// Where each decoration stands, as Settings keeps it: one share of the
+/// taskbar per piece (tree, snowman, gifts, candy cane, lantern), then the
+/// lights (1 or -1); below 0 means not up.
+fn decor_model(l: &decor::Layout) -> ModelRc<f32> {
+    let mut at = vec![-1.0f32; 6];
+    for &(k, x) in &l.pieces {
+        at[k] = x;
+    }
+    at[5] = if l.lights { 1.0 } else { -1.0 };
+    ModelRc::new(VecModel::from(at))
+}
+
+/// The decorations as Settings shows them right now.
+fn decor_layout(s: &SettingsWindow) -> decor::Layout {
+    use slint::Model;
+    let at: Vec<f32> = s.get_decor_at().iter().collect();
+    decor::Layout {
+        pieces: (0..5).filter_map(|k| at.get(k).copied().filter(|x| *x >= 0.0).map(|x| (k, x.clamp(0.0, 1.0)))).collect(),
+        lights: at.get(5).is_some_and(|x| *x >= 0.0),
+    }
 }
 
 /// Every setting into the settings window's controls.
@@ -4744,6 +5848,25 @@ fn fill_settings(s: &SettingsWindow, c: &Config) {
     s.set_glass_frost(c.glass_frost as f32);
     s.set_glass_window(c.glass_window);
     s.set_glass_saver(c.glass_saver);
+    s.set_glass_gpu(c.glass_gpu);
+    s.set_snow(c.snow);
+    s.set_snow_amount(c.snow_amount);
+    s.set_snow_wind(c.snow_wind);
+    s.set_snow_speed(c.snow_speed);
+    s.set_snow_taskbar(c.snow_taskbar);
+    s.set_snow_windows(c.snow_windows);
+    s.set_snow_icons(c.snow_icons);
+    s.set_snow_sweep(c.snow_sweep);
+    s.set_snow_where(c.snow_where);
+    s.set_snow_fullscreen(c.snow_fullscreen);
+    s.set_snow_focus(c.snow_focus);
+    s.set_snow_max(c.snow_max_clear as i32);
+    s.set_decor(c.decor);
+    s.set_decor_at(decor_model(&decor::Layout::parse(&c.decor_items)));
+    s.set_decor_when(c.decor_when);
+    s.set_decor_size(c.decor_size);
+    s.set_decor_twinkle(c.decor_twinkle);
+    s.set_decor_mochi(c.decor_mochi);
     s.set_reduce_motion(c.reduce_motion);
     s.set_show_on(c.show_on);
     s.set_pill_glance(c.pill_glance);
@@ -4779,6 +5902,17 @@ fn fill_settings(s: &SettingsWindow, c: &Config) {
     s.set_pet_size(c.pet_size);
     s.set_pet_moves(c.pet_moves);
     s.set_pet_often(c.pet_often);
+    s.set_pet_hat(c.pet_hat);
+    s.set_pet_neck(c.pet_neck);
+    s.set_pet_coat(c.pet_coat);
+    s.set_pet_feet(c.pet_feet);
+    s.set_pet_hat_color(rgb(c.pet_hat_color));
+    s.set_pet_neck_color(rgb(c.pet_neck_color));
+    s.set_pet_coat_color(rgb(c.pet_coat_color));
+    s.set_pet_feet_color(rgb(c.pet_feet_color));
+    s.set_pet_dress_snow(c.pet_dress_snow);
+    s.set_pet_walk(c.pet_walk);
+    s.set_pet_walk_often(c.pet_walk_often);
     s.set_hide_fullscreen(c.hide_fullscreen);
     s.set_saver_pause(c.saver_pause);
     s.set_autostart(system::autostart_enabled());
@@ -4787,21 +5921,22 @@ fn fill_settings(s: &SettingsWindow, c: &Config) {
 
 /// Mochi's body and eye colors into the settings window, with the hints that go with them.
 /// Settings > Theme > Glass tint: the color, and whether it's one of the dots.
-/// Settings' search: which of the 11 pages have a page name or a setting that
+/// Settings' search: which of the 12 pages have a page name or a setting that
 /// matches every word typed (any case). Empty shows them all.
-fn settings_search(query: &str) -> [bool; 11] {
-    const PAGES: [&str; 11] = [
+fn settings_search(query: &str) -> [bool; 12] {
+    const PAGES: [&str; 12] = [
         "general startup start with windows open settings check for updates automatically restore default settings quit islo",
-        "appearance theme classic liquid glass soft bento mode auto light dark glass tint glass effects live still frost blur glass in this window switch to still on battery saver accent indigo rose island style notch dynamic pill soft shadow reduce animations",
+        "appearance theme classic liquid glass soft bento mode auto light dark glass tint glass effects live still frost blur glass in this window switch to still on battery saver hardware acceleration gpu graphics card accent indigo rose island style notch dynamic pill soft shadow reduce animations",
         "island position edge top bottom left right reset inside the taskbar on the left or right edge icon tab thin sliver full pill show on display monitor pointer behavior island width expand on hover hover delay keep the island open pin",
         "at a glance quiet pill clock and battery in the pill featured on the left show on the right date open island clock in the open island",
         "media & lyrics music media controls colors from album art rest after music pauses volume and brightness lyrics lyric lines lyrics alignment",
         "live activity battery and charging file shelf files timers mic and camera privacy focus notifications",
-        "mochi pet your pet name look body color eye color size come out of the island what mochi does peek walk how often eyes follow the pointer pet and carry friends visit friends nearby bluetooth show my name",
+        "mochi pet your pet name look body color eye color size wardrobe outfit clothes hat beanie earmuffs neck scarf coat puffer jacket sweater feet boots winter dress for the snow walk on the taskbar taskbar walks how often come out of the island what mochi does peek walk how often eyes follow the pointer pet and carry friends visit friends nearby bluetooth show my name",
         "games tic-tac-toe tic tac toe online games room code",
         "full screen & power full-screen apps hide in full-screen apps games videos power pause animations on battery saver",
         "shortcuts keyboard and mouse open or close the island close the island esc change volume scroll move the island drag win alt",
         "about islo version updates release notes what it is memory lyrics lrclib",
+        "snow let it snow winter christmas holiday flakes amount light snowy blizzard fall speed slow normal fast wind still breeze gusty where it shows desktop over apps hide in full screen full-screen apps games videos where it settles taskbar windows desktop icons brush with the pointer sweep keep it off the window i'm using focused window in use active window typing reading maximized maximised keep it clear snow in front decorations decorate the taskbar christmas tree snowman gifts presents candy cane lantern fairy lights twinkling size small medium large mochi stops by december hardware acceleration gpu graphics card",
     ];
     let q = query.to_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
@@ -4872,6 +6007,25 @@ fn read_settings(s: &SettingsWindow, c: &mut Config) {
     c.glass_frost = (s.get_glass_frost().round() as i32).clamp(0, 100);
     c.glass_window = s.get_glass_window();
     c.glass_saver = s.get_glass_saver();
+    c.glass_gpu = s.get_glass_gpu();
+    c.snow = s.get_snow();
+    c.snow_amount = s.get_snow_amount().clamp(0, 2);
+    c.snow_wind = s.get_snow_wind().clamp(0, 2);
+    c.snow_speed = s.get_snow_speed().clamp(0, 2);
+    c.snow_taskbar = s.get_snow_taskbar();
+    c.snow_windows = s.get_snow_windows();
+    c.snow_icons = s.get_snow_icons();
+    c.snow_sweep = s.get_snow_sweep();
+    c.snow_where = s.get_snow_where().clamp(0, 1);
+    c.snow_fullscreen = s.get_snow_fullscreen();
+    c.snow_focus = s.get_snow_focus();
+    c.snow_max_clear = s.get_snow_max() == 1;
+    c.decor = s.get_decor();
+    c.decor_items = decor_layout(s).to_config();
+    c.decor_when = s.get_decor_when().clamp(0, 2);
+    c.decor_size = s.get_decor_size().clamp(0, 2);
+    c.decor_twinkle = s.get_decor_twinkle();
+    c.decor_mochi = s.get_decor_mochi();
     c.reduce_motion = s.get_reduce_motion();
     c.show_on = s.get_show_on().clamp(0, 2);
     c.pill_glance = s.get_pill_glance();
@@ -4907,6 +6061,17 @@ fn read_settings(s: &SettingsWindow, c: &mut Config) {
     c.pet_size = s.get_pet_size().clamp(0, 2);
     c.pet_moves = s.get_pet_moves().clamp(0, 2);
     c.pet_often = s.get_pet_often().clamp(0, 2);
+    c.pet_hat = s.get_pet_hat().clamp(0, 2);
+    c.pet_neck = s.get_pet_neck().clamp(0, 1);
+    c.pet_coat = s.get_pet_coat().clamp(0, 2);
+    c.pet_feet = s.get_pet_feet().clamp(0, 1);
+    c.pet_hat_color = rgb_u32(s.get_pet_hat_color());
+    c.pet_neck_color = rgb_u32(s.get_pet_neck_color());
+    c.pet_coat_color = rgb_u32(s.get_pet_coat_color());
+    c.pet_feet_color = rgb_u32(s.get_pet_feet_color());
+    c.pet_dress_snow = s.get_pet_dress_snow();
+    c.pet_walk = s.get_pet_walk();
+    c.pet_walk_often = s.get_pet_walk_often().clamp(0, 2);
     let name: String = s.get_pet_name().trim().chars().filter(|c| !c.is_control()).take(24).collect();
     if !name.is_empty() {
         c.pet_name = name;
@@ -4922,6 +6087,50 @@ fn rgb(c: u32) -> slint::Color {
 
 fn rgb_u32(c: slint::Color) -> u32 {
     ((c.red() as u32) << 16) | ((c.green() as u32) << 8) | c.blue() as u32
+}
+
+/// The resting pill's width for a state (logical px), before its content is
+/// measured: the content can only make it wider (see `compact_fit_w`).
+fn compact_rule_w(kind: i32, base: f32, synced: bool, taskbar: bool) -> f32 {
+    let w = match kind {
+        // one lyric line: stays a pill, widened so lines fit
+        C_MEDIA if synced => EXPANDED_W,
+        C_MEDIA | C_DROP | C_ERROR => (base + 60.0).clamp(260.0, COMPACT_MAX),
+        C_CHARGING | C_LOW | C_MIC | C_CAMERA | C_FOCUS | C_PET => base.max(220.0),
+        C_NEARBY | C_CALL | C_NOTE_NEW | C_SNOW => (base + 60.0).clamp(260.0, COMPACT_MAX),
+        C_NOTIFY => base.max(220.0),
+        _ => base,
+    };
+    // taskbar mode: live things sit in wings either side of an
+    // empty notch, like the notch apps on a MacBook
+    if taskbar && !matches!(kind, C_IDLE | C_PET | C_GLANCE) { w.max(TB_WINGS_W) } else { w }
+}
+
+/// The pill grows to what its content needs (`compact-need`, measured by the
+/// island's own layout, so no guessing at text widths), up to COMPACT_MAX;
+/// past that its words shorten with "…". Its pieces sit in one row, so they
+/// can never overlap whatever the width.
+fn compact_fit_w(rule: f32, need: f32) -> f32 {
+    if rule >= COMPACT_MAX { rule } else { rule.max(need.min(COMPACT_MAX)) }
+}
+
+/// How far (x, y) is from a rectangle (0 inside it).
+fn rect_dist(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32) -> f32 {
+    let dx = (l - x).max(0.0).max(x - r);
+    let dy = (t - y).max(0.0).max(y - b);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Mochi's clothes (hat, neck, coat, feet; 0 = none) and their colors into one window.
+fn set_wear(g: &PetWear, w: (i32, i32, i32, i32), cfg: &Config) {
+    g.set_hat(w.0);
+    g.set_neck(w.1);
+    g.set_coat(w.2);
+    g.set_feet(w.3);
+    g.set_hat_color(rgb(cfg.pet_hat_color));
+    g.set_neck_color(rgb(cfg.pet_neck_color));
+    g.set_coat_color(rgb(cfg.pet_coat_color));
+    g.set_feet_color(rgb(cfg.pet_feet_color));
 }
 
 /// Mochi's colors (any body and eye color; see pet::colors) and size.
@@ -4995,6 +6204,10 @@ fn wire_island(island: &Island, i: usize) {
     });
     island.on_pet_drop(move |x, y| {
         with_app(|a| a.pet_drop(i, x, y));
+    });
+    // what the resting pill shows got wider or narrower: size it again
+    island.on_compact_need_changed(|| {
+        with_app(|a| a.retarget());
     });
     island.on_game_play(|k| {
         with_app(|a| a.game_play(k.max(0) as usize));
@@ -5242,9 +6455,22 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let app = App {
         views: Vec::new(),
         settings: None,
+        settings_backdrop: None,
         cfg,
         hud_active: false,
         transient: None,
+        snow: None,
+        snow_paused: None,
+        snow_failed: false,
+        walk: None,
+        walk_timer: Timer::default(),
+        decor: None,
+        decor_timer: Timer::default(),
+        decor_tick: Timer::default(),
+        tour: None,
+        tour_tick: Timer::default(),
+        held: None,
+        bar_covered: false,
         flash_wide: false,
         hidden_user: false,
         game_focus: false,
@@ -5387,6 +6613,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
             }
         });
     });
+    // Settings moved or resized: its glass shows what's behind the new place
+    platform::set_moved_hook(|hwnd| {
+        with_app(|a| {
+            let ours = a.settings.as_ref().and_then(|s| platform::native(s.window())).is_some_and(|w| w.hwnd() == hwnd);
+            if ours && a.settings_backdrop.is_some() {
+                a.render_settings_glass();
+            }
+        });
+    });
     let taskbar_created = system::taskbar_created_msg();
     let quit_msg = system::quit_msg();
     platform::set_host_handler(move |hwnd, msg, wp, lp| host_handler(hwnd, msg, wp, lp, taskbar_created, quit_msg));
@@ -5438,6 +6673,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         a.apply_config(); // creates the island(s), places and shows them
         a.schedule_update_checks();
     });
+    // once per version: a short tour of what's new (it covers the snow hello too)
+    Timer::single_shot(Duration::from_secs(4), || {
+        with_app(|a| a.tour_check());
+    });
 
     slint::run_event_loop_until_quit()?;
     APP.with(|a| a.borrow_mut().take());
@@ -5468,6 +6707,8 @@ mod tests {
 
     thread_local! {
         static LAST: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        // added to the real clock: `settle` jumps past every animation
+        static SKIP: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     }
 
     struct TestPlatform;
@@ -5477,12 +6718,21 @@ mod tests {
             LAST.with(|l| *l.borrow_mut() = Some(w.clone()));
             Ok(w)
         }
+        fn duration_since_start(&self) -> Duration {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            START.get_or_init(Instant::now).elapsed() + SKIP.with(|s| s.get())
+        }
     }
 
-    /// Lay out and paint once, which builds the controls of the visible page.
-    fn paint(w: &MinimalSoftwareWindow) {
+    /// Draw, jump 10 s ahead, draw again: every fade and slide has finished.
+    fn settle(w: &MinimalSoftwareWindow, pw: u32, ph: u32) {
+        draw(w, pw, ph);
+        SKIP.with(|s| s.set(s.get() + Duration::from_secs(10)));
+        draw(w, pw, ph);
+    }
+
+    fn draw(w: &MinimalSoftwareWindow, pw: u32, ph: u32) {
         use slint::platform::software_renderer::PremultipliedRgbaColor;
-        let (pw, ph) = (1000u32, 720u32);
         w.set_size(slint::PhysicalSize::new(pw, ph));
         slint::platform::update_timers_and_animations();
         w.request_redraw();
@@ -5490,6 +6740,626 @@ mod tests {
         w.draw_if_needed(|r| {
             r.render(&mut buf, pw as usize);
         });
+    }
+
+    /// One piece of text as it's drawn: where its letters are (window px),
+    /// and the box it's clipped to.
+    #[derive(Debug, Clone)]
+    struct Ink {
+        text: String,
+        r: [f32; 4],
+        clip: [f32; 4],
+        scrolls: bool, // inside a scrolling list: may be cut by its edge on purpose
+    }
+
+    /// Every piece of text the window shows right now, measured by Slint's own
+    /// text layout (so real glyph widths, not estimates). A text's letters can
+    /// run past its box unless it shortens with "…", and this follows them.
+    fn inks(win: &slint::Window) -> Vec<Ink> {
+        use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+        use i_slint_core::items::{
+            Clip, ComplexText, Flickable, Item, Opacity, Orientation, SimpleText, TextHorizontalAlignment as H,
+            TextOverflow, TextVerticalAlignment as V, TextWrap,
+        };
+        use i_slint_core::window::WindowInner;
+        use std::pin::Pin;
+
+        let inner = WindowInner::from_pub(win);
+        let adapter = inner.window_adapter();
+        fn walk(i: &ItemRc, out: &mut Vec<ItemRc>) {
+            out.push(i.clone());
+            let mut c = i.first_child();
+            while let Some(ch) = c {
+                walk(&ch, out);
+                c = ch.next_sibling();
+            }
+        }
+        let mut all = Vec::new();
+        walk(&ItemRc::new(inner.component(), 0), &mut all);
+        let abs = |i: &ItemRc| {
+            let g = i.geometry();
+            let p = i.map_to_window(g.origin);
+            [p.x, p.y, p.x + g.size.width, p.y + g.size.height]
+        };
+        // (preferred width unwrapped, height of the text at `width`)
+        fn measure<T: Item>(t: Pin<&T>, it: &ItemRc, a: &Rc<dyn i_slint_core::window::WindowAdapter>, width: f32) -> (f32, f32) {
+            let w = t.layout_info(Orientation::Horizontal, -1.0, a, it).preferred;
+            let h = t.layout_info(Orientation::Vertical, width, a, it).preferred;
+            (w, h)
+        }
+        let mut out = Vec::new();
+        for it in &all {
+            let b = abs(it);
+            let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
+            let (text, fs, wrap, elide, h, v, clear, (pw, ph)) = if let Some(t) = it.downcast::<ComplexText>() {
+                let t = t.as_pin_ref();
+                (
+                    t.text(),
+                    t.font_size().get(),
+                    t.wrap() != TextWrap::NoWrap,
+                    t.overflow() == TextOverflow::Elide,
+                    t.horizontal_alignment(),
+                    t.vertical_alignment(),
+                    t.color().is_transparent(),
+                    measure(t, it, &adapter, bw),
+                )
+            } else if let Some(t) = it.downcast::<SimpleText>() {
+                let t = t.as_pin_ref();
+                (
+                    t.text(),
+                    t.font_size().get(),
+                    false,
+                    false,
+                    t.horizontal_alignment(),
+                    t.vertical_alignment(),
+                    t.color().is_transparent(),
+                    measure(t, it, &adapter, bw),
+                )
+            } else {
+                continue;
+            };
+            if text.trim().is_empty() || clear {
+                continue;
+            }
+            // shown? (faded out, `visible: false`, clipped away)
+            let (mut opacity, mut hidden, mut scrolls) = (1.0f32, false, false);
+            let mut clip = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+            let mut a = it.parent_item(ParentItemTraversalMode::StopAtPopups);
+            while let Some(p) = a {
+                if let Some(o) = p.downcast::<Opacity>() {
+                    opacity *= o.as_pin_ref().opacity();
+                }
+                let mut cut = |r: [f32; 4]| {
+                    clip = [clip[0].max(r[0]), clip[1].max(r[1]), clip[2].min(r[2]), clip[3].min(r[3])];
+                };
+                if let Some(c) = p.downcast::<Clip>() {
+                    let c = c.as_pin_ref();
+                    if c.clip() {
+                        if c.is_visibility_clip() {
+                            hidden = true;
+                        } else {
+                            cut(abs(&p));
+                        }
+                    }
+                }
+                if p.downcast::<Flickable>().is_some() {
+                    scrolls = true;
+                    cut(abs(&p));
+                }
+                a = p.parent_item(ParentItemTraversalMode::StopAtPopups);
+            }
+            if hidden || opacity < 0.02 {
+                continue;
+            }
+            // where the letters are
+            let iw = if wrap || elide { pw.min(bw) } else { pw };
+            let ih = if wrap && elide { ph.min(bh) } else { ph };
+            let x = match h {
+                H::Center => b[0] + (bw - iw) / 2.0,
+                H::Right | H::End => b[2] - iw,
+                _ => b[0],
+            };
+            let y = match v {
+                V::Center => b[1] + (bh - ih) / 2.0,
+                V::Bottom => b[3] - ih,
+                _ => b[1],
+            };
+            // a line box is taller than its letters: allow the gap above and below
+            let fs = if fs > 0.0 { fs } else { 12.0 };
+            let (gx, gy) = (0.5, fs * 0.15 + 0.5);
+            let r = [x + gx, y + gy, x + iw - gx, y + ih - gy];
+            // nothing of it inside its clip: not drawn
+            if r[2] <= clip[0] || r[0] >= clip[2] || r[3] <= clip[1] || r[1] >= clip[3] {
+                continue;
+            }
+            out.push(Ink { text: text.to_string(), r, clip, scrolls });
+        }
+        out
+    }
+
+    /// What's wrong with the text on screen: words over words, or cut off at
+    /// the island's edge. Empty when it all reads.
+    fn ink_problems(win: &slint::Window) -> (usize, Vec<String>) {
+        let all = inks(win);
+        let mut bad = Vec::new();
+        for (i, a) in all.iter().enumerate() {
+            let c = a.clip;
+            if !a.scrolls && (a.r[0] < c[0] - 0.5 || a.r[2] > c[2] + 0.5 || a.r[1] < c[1] - 0.5 || a.r[3] > c[3] + 0.5) {
+                bad.push(format!("{:?} is cut off (letters {:?}, room {:?})", a.text, a.r, c));
+            }
+            for b in &all[i + 1..] {
+                if a.r[0] < b.r[2] && b.r[0] < a.r[2] && a.r[1] < b.r[3] && b.r[1] < a.r[3] {
+                    bad.push(format!("{:?} {:?} runs into {:?} {:?}", a.text, a.r, b.text, b.r));
+                }
+            }
+        }
+        (all.len(), bad)
+    }
+
+    /// Every resting state, at every width the pill can have, with the longest
+    /// content: nothing is ever cut off or pushed into its neighbor. The
+    /// island measures its own rows (`compact-need`, `compact-squeezed`), so
+    /// this checks real text widths, not estimates.
+    #[test]
+    fn resting_pill_always_fits() {
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+        let isl = Island::new().expect("island");
+        let w = LAST.with(|l| l.borrow().clone()).expect("window adapter");
+        // the longest content each state can show
+        isl.set_compact_title("A very long song title by an even longer artist name, live".into());
+        isl.set_has_media(true);
+        isl.set_lyric_state(2);
+        isl.set_kept_text("128 files".into());
+        isl.set_error_title("Couldn't keep that file".into());
+        isl.set_error_text("Retry".into());
+        isl.set_note_app("Microsoft Outlook Calendar".into());
+        isl.set_note_title("Quarterly planning review with the whole team".into());
+        isl.set_call_name("Someone with a very long name".into());
+        isl.set_pet_name("Mochi the Magnificent".into());
+        isl.set_nearby_text("Bartholomew's Mochi is nearby".into());
+        isl.set_timer_text("1:59:59".into());
+        isl.set_timer_label("Pomodoro focus session".into());
+        isl.set_mic_app("Microsoft Teams (work or school)".into());
+        isl.set_camera_app("Microsoft Teams (work or school)".into());
+        isl.set_focus_text("Until 17:00".into());
+        isl.set_snow_text("New · click".into());
+        isl.set_has_battery(true);
+        isl.set_battery_level(55);
+        isl.set_mode(0);
+        isl.set_tab(false);
+        let icons = |n: usize| ModelRc::new(VecModel::from(vec![slint::Image::default(); n]));
+        let clocks = ["", "9:41", "12:54 · Mon 30 Nov", "12:54 PM · Wed 30 Nov", "Wednesday 30 November"];
+        let kinds = [C_IDLE, C_MEDIA, C_SHELF, C_DROP, C_KEPT, C_CHARGING, C_LOW, C_ERROR, C_TIMER, C_MIC, C_CAMERA, C_FOCUS, C_TIMER_DONE, C_PET, C_NEARBY, C_NOTIFY, C_CALL, C_NOTE_NEW, C_GLANCE, C_SNOW];
+        let mut checked = 0;
+        for &kind in &kinds {
+            isl.set_compact_kind(kind);
+            for taskbar in [false, true] {
+                isl.set_in_taskbar(taskbar);
+                for featured in 0..=4 {
+                    isl.set_featured(featured);
+                    for (notes, count) in [(0, 0), (1, 1), (3, 128)] {
+                        isl.set_note_icons(icons(notes));
+                        isl.set_note_count(count);
+                        for clock in clocks {
+                            isl.set_clock_text(clock.into());
+                            // (drawn first, as the app always has: the rows' pieces exist then)
+                            paint_small(&w);
+                            let need = isl.get_compact_need();
+                            for base in [160.0, 200.0, 250.0, 300.0] {
+                                let rule = compact_rule_w(kind, base, false, taskbar);
+                                let width = compact_fit_w(rule, need);
+                                isl.set_pill_w(width);
+                                paint_small(&w);
+                                assert!(
+                                    !isl.get_compact_squeezed(),
+                                    "state {kind} doesn't fit {width} px (taskbar {taskbar}, featured {featured}, {count} unread, clock {clock:?}, width setting {base})"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the volume / brightness HUD
+        isl.set_mode(1);
+        isl.set_pill_w(HUD_W);
+        paint_small(&w);
+        assert!(!isl.get_compact_squeezed(), "the HUD doesn't fit {HUD_W} px");
+        assert!(checked > 10_000);
+    }
+
+    /// The resting pill as drawn: in every state (the lyrics pill too), every
+    /// size, the taskbar or not, the longest words: no letters ever touch
+    /// other letters or run off the pill. (`resting_pill_always_fits` checks
+    /// the sizing; this checks what ends up on screen.)
+    #[test]
+    fn resting_pill_text_never_touches() {
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+        let isl = Island::new().expect("island");
+        let w = LAST.with(|l| l.borrow().clone()).expect("window adapter");
+        isl.set_reduce_motion(true);
+        isl.set_compact_title("A very long song title by an even longer artist name, live".into());
+        isl.set_has_media(true);
+        isl.set_playing(true);
+        isl.set_lyric_state(2);
+        isl.set_kept_text("128 files".into());
+        isl.set_error_title("Couldn't keep that file".into());
+        isl.set_error_text("Retry".into());
+        isl.set_note_app("Microsoft Outlook Calendar".into());
+        isl.set_note_title("Quarterly planning review with the whole team".into());
+        isl.set_call_name("Someone with a very long name".into());
+        isl.set_pet_name("Wonderful Wilhelmina Woo".into());
+        isl.set_pet_status("Hungry".into());
+        isl.set_nearby_text("Bartholomew's Mochi is nearby".into());
+        isl.set_timer_text("1:59:59".into());
+        isl.set_timer_label("Pomodoro focus session".into());
+        isl.set_timer_running(true);
+        isl.set_mic_app("Microsoft Teams (work or school)".into());
+        isl.set_camera_app("Microsoft Teams (work or school)".into());
+        isl.set_focus_text("Until 17:00".into());
+        isl.set_snow_text("New · click".into());
+        isl.set_has_battery(true);
+        isl.set_battery_level(55);
+        let lines: Vec<slint::SharedString> =
+            (0..10).map(|k| format!("Line {k}: and the words go on and on past the edge of the island").into()).collect();
+        isl.set_lyric_window(ModelRc::new(VecModel::from(lines)));
+        isl.set_mode(0);
+        isl.set_tab(false);
+        isl.set_edge(0);
+        let icons = |n: usize| ModelRc::new(VecModel::from(vec![slint::Image::default(); n]));
+        let clocks = ["", "9:41", "12:54 · Mon 30 Nov", "12:54 PM · Wed 30 Nov", "Wednesday 30 November"];
+        let kinds = [
+            C_IDLE, C_MEDIA, C_SHELF, C_DROP, C_KEPT, C_CHARGING, C_LOW, C_ERROR, C_TIMER, C_MIC, C_CAMERA, C_FOCUS,
+            C_TIMER_DONE, C_LYRICS, C_PET, C_NEARBY, C_NOTIFY, C_CALL, C_NOTE_NEW, C_GLANCE, C_SNOW,
+        ];
+        let (pw, ph) = (WIN_W as u32, 240u32);
+        let (mut checked, mut failures) = (0, Vec::new());
+        for &kind in &kinds {
+            isl.set_compact_kind(kind);
+            for taskbar in [false, true] {
+                isl.set_in_taskbar(taskbar);
+                let h = if taskbar { 48.0 } else { COMPACT_H };
+                isl.set_compact_h(h);
+                for lyric_line in [false, true] {
+                    // (the one-line lyric only changes the music pill)
+                    if lyric_line && kind != C_MEDIA {
+                        continue;
+                    }
+                    isl.set_lyric_line(lyric_line);
+                    // (the featured glyph only shows in the glance pill)
+                    let featured: &[i32] = if kind == C_GLANCE { &[0, 1, 2, 3, 4] } else { &[3] };
+                    for &featured in featured {
+                        isl.set_featured(featured);
+                        for (notes, count) in [(0, 0), (1, 1), (3, 128)] {
+                            isl.set_note_icons(icons(notes));
+                            isl.set_note_count(count);
+                            for clock in clocks {
+                                isl.set_clock_text(clock.into());
+                                for base in [160.0, 300.0] {
+                                    let (width, height, radius) = if kind == C_LYRICS {
+                                        let h: f32 = 16.0 + 10.0 * 20.0;
+                                        (EXPANDED_W, h, (h / 2.0).min(ISLAND_R))
+                                    } else {
+                                        draw(&w, pw, ph);
+                                        let rule = compact_rule_w(kind, base, lyric_line, taskbar);
+                                        (compact_fit_w(rule, isl.get_compact_need()), h, h / 2.0)
+                                    };
+                                    isl.set_pill_w(width);
+                                    isl.set_pill_h(height);
+                                    isl.set_radius(radius);
+                                    settle(&w, pw, ph);
+                                    let (n, bad) = ink_problems(isl.window());
+                                    let what = format!(
+                                        "state {kind} at {width} px (taskbar {taskbar}, lyric line {lyric_line}, featured {featured}, {count} unread, clock {clock:?})"
+                                    );
+                                    if !bad.is_empty() {
+                                        failures.push(format!("{what}:\n    {}", bad.join("\n    ")));
+                                    }
+                                    // (the plain idle pill, Mochi's quiet pill and the music pill
+                                    // in the taskbar, just cover and bars, can be wordless)
+                                    let wordless = matches!(kind, C_IDLE | C_PET | C_GLANCE) || (kind == C_MEDIA && taskbar && !lyric_line);
+                                    if n == 0 && !wordless {
+                                        failures.push(format!("{what}: no text found"));
+                                    }
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the volume / brightness HUD
+        isl.set_mode(1);
+        isl.set_pill_w(HUD_W);
+        isl.set_pill_h(COMPACT_H);
+        isl.set_hud_value(1.0);
+        settle(&w, pw, ph);
+        let (_, bad) = ink_problems(isl.window());
+        failures.extend(bad);
+        let total = failures.len();
+        failures.truncate(12);
+        assert!(failures.is_empty(), "{total} problems, the first ones:\n{}", failures.join("\n"));
+        assert!(checked > 1400, "{checked}");
+    }
+
+    /// The open island: every tab, in every state it has, with the longest
+    /// content, in the classic and Soft Bento looks, with one tab or all of
+    /// them in the header: no words ever run into other words or off the edge.
+    #[test]
+    fn open_island_text_never_overlaps() {
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+        let isl = Island::new().expect("island");
+        let w = LAST.with(|l| l.borrow().clone()).expect("window adapter");
+        let (pw, ph) = (WIN_W as u32, 560u32);
+        let long = "A very long song title by an even longer artist name, live at the Royal Albert Hall";
+        isl.set_reduce_motion(true);
+        isl.set_tab(false);
+        isl.set_edge(0);
+        isl.set_mode(2);
+        isl.set_pill_w(EXPANDED_W);
+        isl.set_pill_h(540.0);
+        isl.set_radius(ISLAND_R);
+        // media
+        isl.set_has_media(true);
+        isl.set_playing(true);
+        isl.set_track_title(long.into());
+        isl.set_subtitle("Someone with a very long artist name · Microsoft Edge".into());
+        isl.set_has_timeline(true);
+        isl.set_elapsed("1:09:32".into());
+        isl.set_duration("1:59:59".into());
+        isl.set_progress(0.4);
+        let rows = move |n: usize, vol: f32| {
+            ModelRc::new(VecModel::from(
+                (0..n)
+                    .map(|k| MediaRow {
+                        title: format!("{k} {long}").into(),
+                        sub: "Paused · Google Chrome · Someone with a very long artist name".into(),
+                        playing: k == 0,
+                        art: slint::Image::default(),
+                        has_art: false,
+                        volume: vol,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        // lyrics
+        let lines: Vec<slint::SharedString> =
+            (0..14).map(|k| format!("Line {k}: and the words go on and on past the edge of the island").into()).collect();
+        isl.set_lyrics(ModelRc::new(VecModel::from(lines)));
+        isl.set_lyric_index(3);
+        isl.set_lyric_scroll(0.0);
+        // notifications
+        let note = |k: usize, call: bool| NoteItem {
+            app: "Microsoft Outlook Calendar and Reminders".into(),
+            initial: "M".into(),
+            title: "Quarterly planning review with the whole extended team".into(),
+            body: "Tomorrow at 09:30 in the big room on the fourth floor, bring your laptop".into(),
+            time: ["now", "59 min", "23 h"][k % 3].into(),
+            call,
+            icon: slint::Image::default(),
+            has_icon: false,
+        };
+        // pet
+        isl.set_pet_status("Hungry · fed 47 hours ago and asking for more".into());
+        isl.set_visitor_owner("Bartholomew Montgomery".into());
+        isl.set_pet_away_to("Bartholomew Montgomery's laptop".into());
+        // shelf
+        isl.set_shelf_summary("128 files · 1023.9 MB".into());
+        let shelf = |n: usize| {
+            ModelRc::new(VecModel::from(
+                (0..n)
+                    .map(|k| ShelfItem {
+                        name: format!("Quarterly report final final v{k} (2).docx").into(),
+                        size: "1023.9 MB".into(),
+                        icon: slint::Image::default(),
+                        has_icon: false,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        // power, timer
+        isl.set_power_title("Charging · 2 h 15 min until it's full".into());
+        isl.set_power_sub("Battery saver is on · Best power efficiency".into());
+        isl.set_timer_text("1:59:59".into());
+        isl.set_timer_label("Pomodoro focus session with a long name".into());
+        isl.set_battery_level(100);
+        // game
+        isl.set_game_code("ABC123".into());
+        isl.set_game_net_text("Couldn't reach the game server. Check your connection and try again in a minute.".into());
+
+        type Setup = Box<dyn Fn(&Island)>;
+        let mut cases: Vec<(String, i32, Setup)> = Vec::new();
+        // media: with and without a timeline, volume, other sessions, every lyric chip
+        for (timeline, vol, list) in [(true, 1.0, 3), (false, -1.0, 0), (true, -1.0, 1), (false, 0.0, 2)] {
+            for chip in 0..=6 {
+                cases.push((
+                    format!("media (timeline {timeline}, volume {vol}, {list} more, lyric chip {chip})"),
+                    P_MEDIA,
+                    Box::new(move |i: &Island| {
+                        i.set_has_media(true);
+                        i.set_has_timeline(timeline);
+                        i.set_media_volume(vol);
+                        i.set_media_list(rows(list, if list == 1 { -1.0 } else { 0.42 }));
+                        i.set_lyric_state(chip);
+                    }),
+                ));
+            }
+        }
+        cases.push(("media (nothing playing)".into(), P_MEDIA, Box::new(|i: &Island| i.set_has_media(false))));
+        // shelf
+        for (n, hover) in [(0, false), (0, true), (1, false), (5, false), (5, true)] {
+            cases.push((
+                format!("shelf ({n} files, dragging over {hover})"),
+                P_SHELF,
+                Box::new(move |i: &Island| {
+                    i.set_shelf_items(shelf(n));
+                    i.set_drag_hover(hover);
+                }),
+            ));
+        }
+        // power
+        for (charging, level) in [(true, 100), (false, 55), (false, 7)] {
+            cases.push((
+                format!("power (charging {charging}, {level}%)"),
+                P_POWER,
+                Box::new(move |i: &Island| {
+                    i.set_charging(charging);
+                    i.set_battery_level(level);
+                }),
+            ));
+        }
+        // timer
+        for (running, paused) in [(false, false), (true, false), (true, true)] {
+            cases.push((
+                format!("timer (running {running}, paused {paused})"),
+                P_TIMER,
+                Box::new(move |i: &Island| {
+                    i.set_timer_running(running);
+                    i.set_timer_paused(paused);
+                }),
+            ));
+        }
+        cases.push(("lyrics".into(), P_LYRICS, Box::new(|_: &Island| {})));
+        // pet: home, out visiting, a visitor, both, the list of PCs nearby
+        for (away, visitor, list, ble, nearby) in [
+            (false, "", false, true, 2),
+            (true, "", false, true, 2),
+            (false, "Sir Fluffington the Third", false, true, 2),
+            (true, "Sir Fluffington the Third", false, true, 2),
+            (false, "", true, true, 2),
+            (false, "", true, true, 0),
+            (false, "", true, false, 0),
+        ] {
+            // (a name stops at 24 characters)
+            for name in ["Mochi", "Wonderful Wilhelmina Woo"] {
+                cases.push((
+                    format!("pet {name:?} (away {away}, visitor {visitor:?}, list {list}, bluetooth {ble}, {nearby} nearby)"),
+                    P_PET,
+                    Box::new(move |i: &Island| {
+                        i.set_pet_name(name.into());
+                        i.set_pet_away(away);
+                        i.set_visitor(visitor.into());
+                        i.set_pet_list_open(list);
+                        i.set_ble_ok(ble);
+                        let all = vec![
+                            NearbyItem { pet: "Sir Fluffington the Third".into(), owner: "Bartholomew Montgomery".into() },
+                            NearbyItem { pet: "Mochi".into(), owner: "Rania".into() },
+                        ];
+                        i.set_nearby(ModelRc::new(VecModel::from(all.into_iter().take(nearby).collect::<Vec<_>>())));
+                    }),
+                ));
+            }
+        }
+        // notifications
+        for (n, call) in [(0, false), (1, true), (3, false), (5, true)] {
+            cases.push((
+                format!("notifications ({n}, call {call})"),
+                P_NOTIF,
+                Box::new(move |i: &Island| {
+                    i.set_notes(ModelRc::new(VecModel::from((0..n).map(|k| note(k, call && k == 0)).collect::<Vec<_>>())));
+                    i.set_note_count(n as i32);
+                }),
+            ));
+        }
+        // tic-tac-toe: every status vs Mochi, every online step
+        for status in ["Your turn", "Mochi is thinking", "Mochi wins", "You win", "Draw", "Their turn", "They win"] {
+            for (sub, btn, level) in [("You 999 · Mochi 999 · Draws 999", "New game", 2), ("Online · room ABC123", "Play again", 1)] {
+                cases.push((
+                    format!("game {status:?} {sub:?}"),
+                    P_GAME,
+                    Box::new(move |i: &Island| {
+                        i.set_game_mode(0);
+                        i.set_game_level(level);
+                        i.set_game_status(status.into());
+                        i.set_game_sub(sub.into());
+                        i.set_game_btn(btn.into());
+                    }),
+                ));
+            }
+        }
+        for net in 0..=5 {
+            cases.push((
+                format!("game online, step {net}"),
+                P_GAME,
+                Box::new(move |i: &Island| {
+                    i.set_game_mode(1);
+                    i.set_game_net(net);
+                    i.set_game_status("Their turn".into());
+                    i.set_game_sub("Online · room ABC123".into());
+                    i.set_game_btn("Leave".into());
+                }),
+            ));
+        }
+
+        let all_tabs = [P_MEDIA, P_SHELF, P_POWER, P_TIMER, P_LYRICS, P_PET, P_NOTIF, P_GAME];
+        let mut checked = 0;
+        let mut seen = 0;
+        let mut failures = Vec::new();
+        let mut look_at = |what: &str, isl: &Island| {
+            settle(&w, pw, ph);
+            let (n, bad) = ink_problems(isl.window());
+            if n == 0 {
+                failures.push(format!("{what}: no text found (is the island open?)"));
+            } else if !bad.is_empty() {
+                failures.push(format!("{what}:\n    {}", bad.join("\n    ")));
+            }
+            seen += n;
+            checked += 1;
+        };
+        for look in [0, 3, 4] {
+            isl.global::<IslandTheme>().set_look(look);
+            for tabs in [1usize, 8] {
+                for battery in [true, false] {
+                    for date in [true, false] {
+                        for clock in [0, 1, 2] {
+                            for (k, (what, panel, setup)) in cases.iter().enumerate() {
+                                // the header's own variety only with the first state of each tab
+                                let first = cases.iter().position(|c| c.1 == *panel) == Some(k);
+                                if !first && !(battery && date && clock == 1) {
+                                    continue;
+                                }
+                                let list: Vec<i32> = if tabs == 1 { vec![*panel] } else { all_tabs.to_vec() };
+                                isl.set_panels(ModelRc::new(VecModel::from(list.clone())));
+                                isl.set_panel(*panel);
+                                isl.set_panel_index(list.iter().position(|p| p == panel).unwrap() as i32);
+                                isl.set_has_battery(battery);
+                                isl.set_header_date(date);
+                                let ring = battery && *panel != P_POWER;
+                                let header = if date {
+                                    fit_clock(clock, "12:54 PM", "Wed 30 Nov", header_clock_room(list.len(), ring))
+                                } else {
+                                    String::new()
+                                };
+                                isl.set_header_clock(header.clone().into());
+                                isl.set_hovering(true);
+                                setup(&isl);
+                                look_at(&format!("{what}, look {look}, {tabs} tabs, battery {battery}, clock {header:?}"), &isl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // a volume change while it's open: the little level bar over the bottom
+        isl.set_vol_toast(true);
+        isl.set_panel(P_POWER);
+        look_at("volume toast over the power tab", &isl);
+        let total = failures.len();
+        failures.truncate(12);
+        assert!(failures.is_empty(), "{total} views with text problems, the first ones:\n{}", failures.join("\n"));
+        assert!(checked > 300 && seen > 1000, "{checked} views, {seen} texts");
+    }
+
+    /// Paint a window the size of an island (a lot cheaper than `paint`).
+    fn paint_small(w: &MinimalSoftwareWindow) {
+        draw(w, 420, 120);
+    }
+
+    /// Lay out and paint once, which builds the controls of the visible page.
+    fn paint(w: &MinimalSoftwareWindow) {
+        draw(w, 1000, 720);
     }
 
     /// Covers lose their corners (transparent), keep their middle and edges.
@@ -5543,6 +7413,7 @@ mod tests {
         assert!(settings_search("  TASKBAR ")[2]); // Island, any case and spacing
         let both = settings_search("battery");
         assert!(both[3] && both[5] && both[8]); // At a glance, Live activity, Full screen & power
+        assert!(settings_search("blizzard")[11]); // Snow
         assert!(settings_search("zzz").iter().all(|&h| !h));
     }
 
@@ -5564,6 +7435,19 @@ mod tests {
             glass_frost: 65,
             glass_window: false,
             glass_saver: false,
+            glass_gpu: false,
+            snow: true,
+            snow_amount: 2,
+            snow_wind: 0,
+            snow_speed: 2,
+            snow_taskbar: false,
+            snow_windows: false,
+            snow_icons: false,
+            snow_sweep: false,
+            snow_where: 1,
+            snow_fullscreen: false,
+            snow_focus: false,
+            snow_max_clear: true,
             show_on: 1,
             featured: 2,
             clock: 0,
@@ -5580,6 +7464,23 @@ mod tests {
             pet_size: 2,
             pet_moves: 1,
             pet_often: 0,
+            pet_hat: 2,
+            pet_neck: 0,
+            pet_coat: 2,
+            pet_feet: 0,
+            pet_hat_color: 0xa9b0fd,
+            pet_neck_color: 0xfc90bc,
+            pet_coat_color: 0x6fd087,
+            pet_feet_color: 0xf5f5f5,
+            pet_dress_snow: false,
+            pet_walk: false,
+            pet_walk_often: 2,
+            decor: false,
+            decor_items: "snowman@0.500,cane@0.540".into(),
+            decor_when: 2,
+            decor_size: 1,
+            decor_twinkle: false,
+            decor_mochi: false,
             games_online: false,
             art_tint: false,
             update_check: false,
@@ -5589,7 +7490,7 @@ mod tests {
         let w = LAST.with(|l| l.borrow().clone()).expect("window adapter");
         paint(&w);
         fill_settings(&s, &c);
-        for page in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 0] {
+        for page in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2, 0] {
             s.set_page(page);
             paint(&w);
         }

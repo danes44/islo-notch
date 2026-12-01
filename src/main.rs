@@ -16,9 +16,15 @@ mod brightness;
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
+mod decor;
+#[cfg(windows)]
+mod hands;
+#[cfg(windows)]
 mod game;
 #[cfg(windows)]
 mod glass;
+#[cfg(windows)]
+mod gpu;
 #[cfg(windows)]
 mod http;
 #[cfg(windows)]
@@ -39,6 +45,8 @@ mod pet;
 mod platform;
 #[cfg(windows)]
 mod shelf;
+#[cfg(windows)]
+mod snow;
 #[cfg(windows)]
 mod spring;
 #[cfg(windows)]

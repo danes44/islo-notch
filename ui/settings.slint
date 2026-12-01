@@ -5,6 +5,7 @@
 // Soft Bento (calm surfaces, cards edged in glass, an indigo or rose accent).
 
 import { Icon, LineIcon, Icons, BrandMark, Mochi } from "icons.slint";
+import { DecorArt } from "decor.slint";
 
 export global S {
     in property <bool> dark: true;
@@ -16,10 +17,11 @@ export global S {
     // Soft Bento, and its accent (rose instead of indigo)
     in property <bool> soft: false;
     in property <bool> rose-accent: false;
-    out property <color> surface-100: glass ? #1b1d29 : soft ? (dark ? #1e2029 : #eff1f5) : dark ? #1c1c1e : #f6f6f8; // window
-    out property <color> side: glass ? #212433 : soft ? surface-100 : dark ? #242428 : #ececf0;                         // sidebar
-    out property <color> surface-200: glass ? #282b3a : soft ? (dark ? #272a35 : #ffffff) : dark ? #2a2a2d : #ffffff; // cards
-    out property <color> surface-300: glass ? #343849 : soft ? (dark ? #323644 : #eceef3) : dark ? #38383c : #ebebef; // hover
+    // Liquid Glass surfaces are see-through: Windows' Acrylic blur shows under them.
+    out property <color> surface-100: glass ? #0e101a52 : soft ? (dark ? #1e2029 : #eff1f5) : dark ? #1c1c1e : #f6f6f8; // window
+    out property <color> side: glass ? #00000029 : soft ? surface-100 : dark ? #242428 : #ececf0;                         // sidebar
+    out property <color> surface-200: glass ? #ffffff14 : soft ? (dark ? #272a35 : #ffffff) : dark ? #2a2a2d : #ffffff; // cards
+    out property <color> surface-300: glass ? #ffffff24 : soft ? (dark ? #323644 : #eceef3) : dark ? #38383c : #ebebef; // hover
     out property <color> hairline: glass ? #ffffff17 : soft ? (dark ? #2e3240 : #e1e4ea) : dark ? #38383c : #e8e8ec;
     out property <color> border: glass ? #ffffff40 : soft ? (dark ? #4a5062 : #c5cad6) : dark ? #5a5a60 : #c8c8ce;
     out property <color> ink: glass ? #ffffff : soft ? (dark ? #eef0f5 : #1d2230) : dark ? #f5f5f5 : #141414;
@@ -34,9 +36,9 @@ export global S {
     out property <color> seg-on: glass ? #ffffff4d : soft ? (dark ? #3a3e4c : #ffffff) : dark ? #636369 : #ffffff;
     out property <color> sel: glass ? #ffffff33 : soft ? surface-200 : primary;                                        // selected page
     out property <color> sel-ink: glass || soft ? ink : #ffffff;
-    // Soft Bento's glass edge: lit at the top, a soft shade at the bottom
-    out property <color> edge-lit: dark ? #ffffff38 : #e4e8ef;
-    out property <color> edge-shade: dark ? #ffffff0d : #c4cad7;
+    // the glass edge (Soft Bento cards, Liquid Glass panes): lit at the top, a soft shade at the bottom
+    out property <color> edge-lit: glass ? #ffffff66 : dark ? #ffffff38 : #e4e8ef;
+    out property <color> edge-shade: glass ? #ffffff12 : dark ? #ffffff0d : #c4cad7;
     out property <color> positive: dark || glass ? #46a758 : #2e7d32;
     out property <color> rose: dark || glass ? #fc90bc : #b54879;
     out property <color> orange: dark || glass ? #f99f55 : #ab5e0c;
@@ -174,6 +176,7 @@ component Segmented inherits Rectangle {
             border-width: root.current == i && S.soft && !S.dark ? 1px : 0px;
             border-color: S.hairline;
             animate background { duration: S.instant; }
+            if root.current == i && S.glass : GlassEdge { r: 6px; }
             lbl := Text {
                 text: opt;
                 font-size: 12px;
@@ -206,7 +209,7 @@ component Button inherits Rectangle {
     // a disabled primary button drops its fill and looks like the other buttons,
     // so a faded blue never reads as "press me"
     property <bool> filled: root.primary && root.enabled;
-    border-width: root.filled ? 0px : 1px;
+    border-width: root.filled || S.glass ? 0px : 1px;
     border-color: S.border;
     background: root.filled ? (ta.pressed ? S.primary.darker(0.15) : S.primary) : ta.pressed && root.enabled ? S.seg : ta.has-hover && root.enabled ? S.surface-300 : S.surface-200;
     opacity: root.enabled ? 1 : 0.45;
@@ -225,6 +228,7 @@ component Button inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
+    if S.glass && !root.filled : GlassEdge { r: 7px; }
 }
 
 component TextField inherits Rectangle {
@@ -353,6 +357,138 @@ component ColorPicker inherits HorizontalLayout {
     }
 }
 
+/// A row of color dots, for Mochi's clothes (the island's feature hues).
+component DotPicker inherits HorizontalLayout {
+    in-out property <color> current;
+    callback picked();
+    property <[color]> colors: [#fc90bc, #f99f55, #6fd087, #71bfff, #a9b0fd, #d3b63b, #f5f5f5, #f4514f];
+    spacing: 4px;
+    alignment: end;
+    for c in root.colors : Rectangle {
+        width: 24px;
+        height: 24px;
+        Rectangle {
+            visible: root.current == c;
+            border-radius: 12px;
+            border-width: 2px;
+            border-color: S.primary;
+        }
+        Rectangle {
+            x: 5px;
+            y: 5px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: c;
+            border-width: 1px;
+            border-color: dot-ta.has-hover ? S.ink : S.border;
+        }
+        dot-ta := TouchArea {
+            clicked => {
+                root.current = c;
+                root.picked();
+            }
+        }
+    }
+}
+
+// A little screen that shows what a snow option does: flakes fall over the
+// desktop and the windows, and pass behind the window you're using (outlined
+// in the accent, a caret blinking in it) when `clear` is on. `maxed`: that
+// window fills the screen above the taskbar.
+component SnowScene inherits Rectangle {
+    in property <bool> clear;
+    in property <bool> maxed;
+    in property <bool> enabled: true;
+    width: 128px;
+    height: 76px;
+    border-radius: 8px;
+    clip: true;
+    background: S.dark || S.glass ? #2d4a72 : #a9c1df;
+    opacity: root.enabled ? 1 : 0.45;
+    property <color> win: S.dark || S.glass ? #3b3e47 : #ffffff;
+    property <color> bar: S.dark || S.glass ? #4a4e59 : #e6e7ec;
+    property <color> line: S.dark || S.glass ? #5a5f6c : #d9dae0;
+    // the window you're using
+    property <length> fx: root.maxed ? 0px : 52px;
+    property <length> fy: root.maxed ? 0px : 22px;
+    property <length> fw: root.maxed ? root.width : 68px;
+    property <length> fh: root.maxed ? root.height - 9px : 42px;
+    property <float> t: S.reduce ? 0 : animation-tick() / 1ms;
+    // another window, behind it
+    if !root.maxed : Rectangle {
+        x: 8px;
+        y: 10px;
+        width: 58px;
+        height: 40px;
+        border-radius: 4px;
+        background: root.win;
+        clip: true;
+        Rectangle { y: 0; height: 7px; background: root.bar; }
+        Rectangle { x: 6px; y: 14px; width: 30px; height: 3px; border-radius: 1.5px; background: root.line; }
+        Rectangle { x: 6px; y: 21px; width: 42px; height: 3px; border-radius: 1.5px; background: root.line; }
+    }
+    // the window you're using
+    Rectangle {
+        x: root.fx;
+        y: root.fy;
+        width: root.fw;
+        height: root.fh;
+        border-radius: root.maxed ? 0px : 4px;
+        background: root.win;
+        border-width: 1.5px;
+        border-color: S.primary;
+        clip: true;
+        Rectangle { x: 1.5px; y: 1.5px; width: parent.width - 3px; height: 6px; background: S.primary.with-alpha(0.22); }
+        Rectangle { x: 8px; y: 15px; width: 34px; height: 3px; border-radius: 1.5px; background: root.line; }
+        Rectangle { x: 8px; y: 22px; width: min(46px, parent.width - 16px); height: 3px; border-radius: 1.5px; background: root.line; }
+        Rectangle { x: 8px; y: 29px; width: 20px; height: 3px; border-radius: 1.5px; background: root.line; }
+        // you're typing here
+        Rectangle {
+            x: 30px;
+            y: 27px;
+            width: 1px;
+            height: 7px;
+            background: S.ink;
+            opacity: S.reduce || mod(root.t, 1000) < 550 ? 1 : 0;
+        }
+    }
+    // the taskbar
+    Rectangle {
+        y: parent.height - 9px;
+        height: 9px;
+        background: S.dark || S.glass ? #141418 : #f3f3f6;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 3px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            for c in [#4f7cff, #f99f55, #6fd087] : Rectangle { width: 5px; border-radius: 1.5px; background: c; }
+        }
+    }
+    // the snow: in front of everything, except over the window you're using
+    for f in [
+        { x: 4, s: 1.0, o: 10 }, { x: 13, s: 0.8, o: 52 }, { x: 22, s: 1.15, o: 31 }, { x: 31, s: 0.9, o: 77 },
+        { x: 40, s: 1.05, o: 5 }, { x: 48, s: 0.85, o: 60 }, { x: 57, s: 1.2, o: 22 }, { x: 65, s: 0.95, o: 84 },
+        { x: 73, s: 1.1, o: 40 }, { x: 82, s: 0.8, o: 15 }, { x: 90, s: 1.0, o: 66 }, { x: 99, s: 1.15, o: 3 },
+        { x: 107, s: 0.9, o: 48 }, { x: 115, s: 1.05, o: 90 }, { x: 122, s: 0.85, o: 28 }, { x: 36, s: 1.0, o: 45 },
+        { x: 86, s: 0.95, o: 71 }, { x: 61, s: 1.1, o: 58 },
+    ] : Rectangle {
+        property <length> d: f.s > 1.05 ? 3.5px : 2.5px;
+        x: f.x * 1px + sin((root.t * 0.06 + f.o * 40) * 1deg) * 2px;
+        y: mod(f.o + root.t * 0.02 * f.s, 92) * 1px - 8px;
+        width: self.d;
+        height: self.d;
+        border-radius: self.d / 2;
+        background: #ffffff;
+        border-width: S.dark || S.glass ? 0px : 0.5px;
+        border-color: #7d93b3;
+        property <bool> behind: root.clear && self.x + self.d > root.fx && self.x < root.fx + root.fw
+            && self.y + self.d > root.fy && self.y < root.fy + root.fh;
+        opacity: self.behind ? 0 : 0.95;
+    }
+}
+
 component Badge inherits Rectangle {
     in property <string> text: "New";
     height: 20px;
@@ -445,16 +581,16 @@ component Row inherits Rectangle {
     }
 }
 
-// A rounded card of rows (Soft Bento: edged in glass instead of a hairline).
+// A rounded card of rows (Soft Bento and Liquid Glass: edged in glass instead of a hairline).
 component Card inherits Rectangle {
     background: S.surface-200;
     border-radius: S.soft ? 16px : 12px;
-    border-width: S.soft ? 0px : 1px;
+    border-width: S.soft || S.glass ? 0px : 1px;
     border-color: S.hairline;
     VerticalLayout {
         @children
     }
-    if S.soft : GlassEdge { r: 16px; }
+    if S.soft || S.glass : GlassEdge { r: S.soft ? 16px : 12px; }
 }
 
 component GroupTitle inherits Text {
@@ -515,6 +651,7 @@ component NavItem inherits Rectangle {
     ta := TouchArea {
         clicked => { root.clicked(); }
     }
+    if root.active && S.glass : GlassEdge { r: 8px; }
 }
 
 // Settings > Appearance > Theme: a small picture of each theme, in the current mode.
@@ -663,7 +800,7 @@ export component SettingsWindow inherits Window {
     min-width: 820px;
     min-height: 520px;
     default-font-family: "Segoe UI Variable Text";
-    background: S.surface-100;
+    background: root.glass-shown ? transparent : S.surface-100;
 
     in property <bool> dark: true;
     in property <bool> reduce-ui: false;
@@ -689,10 +826,13 @@ export component SettingsWindow inherits Window {
     }
 
     // 0 General, 1 Appearance, 2 Island, 3 At a glance, 4 Media & lyrics,
-    // 5 Live activity, 6 Mochi, 7 Games, 8 Full screen & power, 9 Shortcuts, 10 About
+    // 5 Live activity, 6 Mochi, 7 Games, 8 Full screen & power, 9 Shortcuts, 10 About,
+    // 11 Snow
     in-out property <int> page: 1;
     // which pages match the search (Rust looks through each page's settings)
-    in property <[bool]> nav-hit: [true, true, true, true, true, true, true, true, true, true, true];
+    in property <[bool]> nav-hit: [true, true, true, true, true, true, true, true, true, true, true, true];
+    // the sidebar's order (Snow sits with the fun pages, after Games)
+    property <[int]> nav-order: [0, 1, 2, 3, 4, 5, 6, 7, 11, 8, 9, 10];
     in property <string> saved-key: "";
     // Changes wait in the window until Save (Islo writes islo.ini and reads it back).
     in property <bool> dirty: false;
@@ -717,6 +857,40 @@ export component SettingsWindow inherits Window {
     in-out property <float> glass-frost: 40;
     in-out property <bool> glass-window: true;
     in-out property <bool> glass-saver: true;
+    in-out property <bool> glass-gpu: true;     // Liquid Glass on the graphics card (snow needs it too)
+    // ---- snow ----
+    in-out property <bool> snow: false;
+    in-out property <int> snow-amount: 1; // 0 light, 1 snowy, 2 blizzard
+    in-out property <int> snow-wind: 1;   // 0 still, 1 breeze, 2 gusty
+    in-out property <int> snow-speed: 1;  // 0 slow, 1 normal, 2 fast
+    in-out property <bool> snow-taskbar: true;
+    in-out property <bool> snow-windows: true;
+    in-out property <bool> snow-icons: true;
+    in-out property <bool> snow-sweep: true;
+    in-out property <int> snow-where: 0;  // 0 in front of windows, 1 on the desktop only
+    in-out property <bool> snow-fullscreen: true;
+    in-out property <bool> snow-focus: true;  // no flakes in front of the window you're using
+    in-out property <int> snow-max: 0;        // a maximized one: 0 snow in front, 1 kept clear too
+    // ---- winter decorations on the taskbar ----
+    in-out property <bool> decor: true;
+    // where each piece stands, 0 (left end) .. 1 (right end); below 0: not up.
+    // 0 tree, 1 snowman, 2 gifts, 3 candy cane, 4 lantern, 5 the fairy lights (1 or -1)
+    in-out property <[float]> decor-at: [0.07, 0.79, 0.11, -1, 0.26, 1];
+    in-out property <int> decor-when: 0;   // 0 while it snows, 1 in December, 2 always
+    in-out property <int> decor-size: 0;   // 0 small, 1 medium, 2 large
+    in-out property <bool> decor-twinkle: true;
+    in-out property <bool> decor-mochi: true;
+    // put a piece up (in a free spot) or take it away
+    callback decor-toggle(int);
+    // a piece's height on the taskbar at the chosen size (as HEIGHTS in decor.rs)
+    pure function decor-px(k: int) -> length {
+        [[30px, 46px, 58px], [26px, 41px, 51px], [12px, 19px, 24px], [18px, 28px, 35px], [19px, 30px, 37px]][k][root.decor-size]
+    }
+    in property <bool> glass-warn: false;       // Liquid Glass just picked: say what it costs
+    // Settings' own live glass (hardware acceleration): the screen behind this
+    // window, bent and lit like the island's, drawn under everything
+    in property <bool> glass-shown: false;
+    in property <image> glass-image;
     in-out property <bool> reduce-motion: false;
     in property <bool> system-reduce-motion: false;
     in-out property <int> show-on: 0;
@@ -763,6 +937,18 @@ export component SettingsWindow inherits Window {
     in-out property <int> pet-size: 1;  // 0 small, 1 medium, 2 large
     in-out property <int> pet-moves: 2; // 0 peek, 1 walk around, 2 both
     in-out property <int> pet-often: 1; // 0 rarely, 1 sometimes, 2 often
+    // ---- Mochi's wardrobe ----
+    in-out property <int> pet-hat: 1;   // 0 none, 1 beanie, 2 earmuffs
+    in-out property <int> pet-neck: 1;  // 0 none, 1 scarf
+    in-out property <int> pet-coat: 1;  // 0 none, 1 puffer, 2 sweater
+    in-out property <int> pet-feet: 1;  // 0 none, 1 boots
+    in-out property <color> pet-hat-color: #fc90bc;
+    in-out property <color> pet-neck-color: #71bfff;
+    in-out property <color> pet-coat-color: #f99f55;
+    in-out property <color> pet-feet-color: #6fd087;
+    in-out property <bool> pet-dress-snow: true;
+    in-out property <bool> pet-walk: true;
+    in-out property <int> pet-walk-often: 1;
     in-out property <bool> hide-fullscreen: true;
     in-out property <bool> saver-pause: true;
     // ---- general ----
@@ -789,6 +975,7 @@ export component SettingsWindow inherits Window {
     callback check-update();
     callback install-update();
     callback open-releases();
+    callback show-tour();
     callback set-up-notifications();
     callback remove-notifications();
     callback set-pet-color(int, color); // 0 body, 1 eyes, 2 glass tint
@@ -806,7 +993,20 @@ export component SettingsWindow inherits Window {
         { label: "Full screen & power", hue: #0a84ff, icon: "M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" },
         { label: "Shortcuts", hue: #636366, gap: true, icon: "M4 6h16v12H4zM8 10h.01M12 10h.01M16 10h.01M8 14h8" },
         { label: "About", hue: #8e8e93, icon: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01" },
+        { label: "Snow", hue: #4aa8e8, icon: "M12 2v20M3.34 7l17.32 10M20.66 7 3.34 17M9.4 3 12 5.6 14.6 3M9.4 21 12 18.4 14.6 21M21.09 9.75 17.54 8.8 18.49 5.25M18.49 18.75 17.54 15.2 21.09 14.25M5.51 5.25 6.46 8.8 2.91 9.75M2.91 14.25 6.46 15.2 5.51 18.75" },
     ];
+
+    if root.glass-shown : Image {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        source: root.glass-image;
+        image-fit: fill;
+    }
+    if root.glass-shown : Rectangle {
+        background: S.surface-100;
+    }
 
     HorizontalLayout {
         // ---------- sidebar ----------
@@ -855,6 +1055,7 @@ export component SettingsWindow inherits Window {
                         background: S.soft || S.glass ? S.surface-200 : S.dark ? #2e2e33 : #e3e3e8;
                         border-width: S.soft ? 1px : 0px;
                         border-color: S.hairline;
+                        if S.glass : GlassEdge { r: 8px; }
                         LineIcon {
                             x: 9px;
                             y: 8px;
@@ -884,9 +1085,10 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                for n[i] in root.nav : VerticalLayout {
+                for i in root.nav-order : VerticalLayout {
+                    property <NavEntry> n: root.nav[i];
                     property <bool> show: root.nav-hit[i] && (i != 6 || root.has-pet);
-                    padding-top: self.show && n.gap ? 16px : 0px;
+                    padding-top: self.show && self.n.gap ? 16px : 0px;
                     if self.show : NavItem {
                         entry: n;
                         active: root.page == i;
@@ -966,6 +1168,417 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
+                    // ======== Snow ========
+                    if root.page == 11 : VerticalLayout {
+                        spacing: 8px;
+                        GroupTitle { text: "Snow"; }
+                        Card {
+                            Row {
+                                first: true;
+                                name: "Let it snow";
+                                new-badge: true;
+                                desc: root.glass-gpu
+                                    ? "Snowflakes drift down and pile up where they land. Clicks go straight through, and it stops while your PC is locked."
+                                    : "Snow is drawn by the graphics card: turn on hardware acceleration below to let it snow.";
+                                saved: root.saved-key == "snow";
+                                Toggle {
+                                    checked <=> root.snow;
+                                    enabled: root.glass-gpu;
+                                    toggled => { root.changed("snow"); }
+                                }
+                            }
+                            Row {
+                                name: "Where it shows";
+                                desc: root.snow-where == 0
+                                    ? "In front of your windows, like snow on the glass."
+                                    : "Only on your desktop, behind your apps: a window covers the snow. While apps cover the whole desktop, snow isn’t drawn at all.";
+                                saved: root.saved-key == "snow_where";
+                                Segmented {
+                                    options: ["Over windows", "Desktop only"];
+                                    enabled: root.snow && root.glass-gpu;
+                                    current <=> root.snow-where;
+                                    selected => { root.changed("snow_where"); }
+                                }
+                            }
+                            Row {
+                                name: "Behind full-screen programs";
+                                desc: root.snow-fullscreen
+                                    ? "A program that fills the screen (full screen, or a borderless window) covers the snow on that monitor, and Islo stops drawing it there. Other monitors keep snowing."
+                                    : "Snow stays in front of everything, full-screen games and videos included.";
+                                saved: root.saved-key == "snow_fullscreen";
+                                Toggle { checked <=> root.snow-fullscreen; enabled: root.snow && root.glass-gpu; toggled => { root.changed("snow_fullscreen"); } }
+                            }
+                            Row {
+                                name: "Keep it off the window I'm using";
+                                new-badge: true;
+                                desc: root.snow-where == 1
+                                    ? "Desktop only already keeps the snow behind every window."
+                                    : root.snow-focus
+                                    ? "Snow passes behind the window you're working in (outlined in the picture), so it never falls over what you read or type. Your other windows keep their snow."
+                                    : "Snow falls in front of every window, the one you're using too.";
+                                saved: root.saved-key == "snow_focus";
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    SnowScene {
+                                        clear: root.snow-focus;
+                                        enabled: root.snow && root.glass-gpu && root.snow-where == 0;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Toggle {
+                                            checked <=> root.snow-focus;
+                                            enabled: root.snow && root.glass-gpu && root.snow-where == 0;
+                                            toggled => { root.changed("snow_focus"); }
+                                        }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "When that window is maximized";
+                                new-badge: true;
+                                desc: root.snow-where == 1
+                                    ? "Desktop only already keeps the snow behind every window."
+                                    : !root.snow-focus
+                                    ? "Turn on Keep it off the window I'm using to choose."
+                                    : root.snow-max == 1
+                                    ? "It stays clear too: no snow in front of it, only over the taskbar and your other monitors."
+                                    : "Snow still falls in front of it, as over the whole desktop. Smaller windows you use stay clear.";
+                                saved: root.saved-key == "snow_max";
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    SnowScene {
+                                        maxed: true;
+                                        clear: root.snow-focus && root.snow-max == 1;
+                                        enabled: root.snow && root.glass-gpu && root.snow-where == 0 && root.snow-focus;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            options: ["Snow in front", "Keep it clear"];
+                                            enabled: root.snow && root.glass-gpu && root.snow-where == 0 && root.snow-focus;
+                                            current <=> root.snow-max;
+                                            selected => { root.changed("snow_max"); }
+                                        }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "Amount";
+                                desc: "A few flakes, a steady snowfall, or a blizzard that buries everything fast.";
+                                saved: root.saved-key == "snow_amount";
+                                Segmented {
+                                    options: ["Light", "Snowy", "Blizzard"];
+                                    enabled: root.snow && root.glass-gpu;
+                                    current <=> root.snow-amount;
+                                    selected => { root.changed("snow_amount"); }
+                                }
+                            }
+                            Row {
+                                name: "Fall speed";
+                                desc: "Slow drifts down like big soft flakes; fast comes down like a squall. The same amount of snow either way.";
+                                saved: root.saved-key == "snow_speed";
+                                Segmented {
+                                    options: ["Slow", "Normal", "Fast"];
+                                    enabled: root.snow && root.glass-gpu;
+                                    current <=> root.snow-speed;
+                                    selected => { root.changed("snow_speed"); }
+                                }
+                            }
+                            Row {
+                                name: "Wind";
+                                desc: "How much the flakes drift sideways as they fall.";
+                                saved: root.saved-key == "snow_wind";
+                                Segmented {
+                                    options: ["Still", "Breeze", "Gusty"];
+                                    enabled: root.snow && root.glass-gpu;
+                                    current <=> root.snow-wind;
+                                    selected => { root.changed("snow_wind"); }
+                                }
+                            }
+                            Row {
+                                name: "Hardware acceleration";
+                                desc: "Snow covers your whole screen every frame, so the graphics card draws it (the processor would work hard and drain the battery). Shared with Liquid Glass.";
+                                saved: root.saved-key == "gpu";
+                                Toggle { checked <=> root.glass-gpu; toggled => { root.changed("gpu"); } }
+                            }
+                        }
+
+                        Rectangle { height: 4px; }
+                        GroupTitle { text: "Where it settles"; }
+                        Card {
+                            Row {
+                                first: true;
+                                name: "Taskbar";
+                                desc: "Drifts build up along the top of the taskbar.";
+                                saved: root.saved-key == "snow_taskbar";
+                                Toggle { checked <=> root.snow-taskbar; enabled: root.snow && root.glass-gpu; toggled => { root.changed("snow_taskbar"); } }
+                            }
+                            Row {
+                                name: "Windows";
+                                desc: "Snow lies on the top edge of open windows. Move a window to shake it off; close it and the snow falls.";
+                                saved: root.saved-key == "snow_windows";
+                                Toggle { checked <=> root.snow-windows; enabled: root.snow && root.glass-gpu; toggled => { root.changed("snow_windows"); } }
+                            }
+                            Row {
+                                name: "Desktop icons";
+                                desc: "A little cap of snow on each icon, when you can see the desktop.";
+                                saved: root.saved-key == "snow_icons";
+                                Toggle { checked <=> root.snow-icons; enabled: root.snow && root.glass-gpu; toggled => { root.changed("snow_icons"); } }
+                            }
+                            Row {
+                                name: "Brush with the pointer";
+                                desc: "Move the pointer through a drift to sweep it away, and through falling snow to scatter it.";
+                                saved: root.saved-key == "snow_sweep";
+                                Toggle { checked <=> root.snow-sweep; enabled: root.snow && root.glass-gpu; toggled => { root.changed("snow_sweep"); } }
+                            }
+                        }
+
+                        GroupTitle { text: "Decorations"; }
+                        Card {
+                            Row {
+                                first: true;
+                                name: "Decorate the taskbar";
+                                new-badge: true;
+                                desc: !root.decor
+                                    ? "Little winter things stand on your taskbar’s top edge. Drag one along the taskbar to move it."
+                                    : root.decor-when == 0 && !root.snow
+                                    ? "They come out with the snow: turn on Let it snow above, or choose In December or Always below."
+                                    : "Little winter things stand on your taskbar’s top edge, in the snow. Drag one along the taskbar to move it; they never cover the taskbar’s icons.";
+                                saved: root.saved-key == "decor";
+                                Toggle { checked <=> root.decor; toggled => { root.changed("decor"); } }
+                            }
+                            // your taskbar: drag a piece to move it, Delete takes the selected one away
+                            preview := Rectangle {
+                                property <int> sel: -1;
+                                min-height: 152px;
+                                opacity: root.decor ? 1 : 0.45;
+                                Rectangle { x: 16px; y: 0; width: parent.width - 32px; height: 1px; background: S.hairline; }
+                                Text {
+                                    x: 16px;
+                                    y: 12px;
+                                    text: "Your taskbar";
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: S.ink;
+                                }
+                                Text {
+                                    x: 16px;
+                                    y: 30px;
+                                    width: parent.width - 32px;
+                                    text: "Drag a decoration to move it, here or on the taskbar. Select one and press Delete to take it away.";
+                                    font-size: 12px;
+                                    color: S.ink-muted;
+                                    overflow: elide;
+                                }
+                                strip-focus := FocusScope {
+                                    x: 16px;
+                                    y: 54px;
+                                    width: parent.width - 32px;
+                                    height: 86px;
+                                    key-pressed(e) => {
+                                        if (preview.sel >= 0 && (e.text == Key.Delete || e.text == Key.Backspace)) {
+                                            root.decor-at[preview.sel] = -1;
+                                            preview.sel = -1;
+                                            root.changed("decor_items");
+                                            return accept;
+                                        }
+                                        reject
+                                    }
+                                    strip := Rectangle {
+                                        border-radius: 8px;
+                                        clip: true;
+                                        background: S.dark || S.glass ? #22324a : #a9c1df;
+                                        // a click on the strip itself clears the selection
+                                        TouchArea {
+                                            enabled: root.decor;
+                                            clicked => {
+                                                preview.sel = -1;
+                                                strip-focus.focus();
+                                            }
+                                        }
+                                        // the taskbar
+                                        Rectangle {
+                                            y: parent.height - 30px;
+                                            height: 30px;
+                                            background: S.dark || S.glass ? #1c1c1c : #f3f3f3;
+                                            HorizontalLayout {
+                                                alignment: center;
+                                                spacing: 6px;
+                                                padding-top: 8px;
+                                                padding-bottom: 8px;
+                                                Rectangle { width: 12px; border-radius: 2px; background: #4cc2ff; }
+                                                Rectangle { width: 92px; border-radius: 7px; background: S.dark || S.glass ? #2b2b2b : #ffffff; }
+                                                for c in [#e8b33c, #3b82c4, #4caf72, #d9534f] : Rectangle { width: 14px; border-radius: 4px; background: c; }
+                                            }
+                                        }
+                                        // the fairy lights along its top edge
+                                        if root.decor-at[5] >= 0 : string := Rectangle {
+                                            y: parent.height - 30px - 9px;
+                                            height: 9px;
+                                            property <int> n: floor(self.width / 14px);
+                                            Rectangle { y: 1px; height: 1px; background: #3b4152; }
+                                            for i in string.n : Rectangle {
+                                                x: (i + 0.5) * 14px - 2px;
+                                                y: 1px + abs(sin(i * 60deg)) * 2px;
+                                                width: 4px;
+                                                height: 6px;
+                                                border-radius: 2px;
+                                                background: [#f3cf4a, #fc90bc, #71bfff, #6fd087, #f99f55][mod(i, 5)];
+                                            }
+                                        }
+                                        // the pieces, standing on its top edge (three quarters of their taskbar size)
+                                        for k in 5 : piece := DecorArt {
+                                            property <float> at: root.decor-at[k];
+                                            visible: self.at >= 0;
+                                            kind: k;
+                                            h: root.decor-px(k) * 0.75;
+                                            x: clamp(self.at * parent.width - self.width / 2, 0px, parent.width - self.width);
+                                            y: parent.height - 30px - self.height + 1px;
+                                            Rectangle {
+                                                x: -4px;
+                                                y: -4px;
+                                                width: parent.width + 8px;
+                                                height: parent.height + 6px;
+                                                border-radius: 6px;
+                                                border-width: 1.5px;
+                                                border-color: preview.sel == k ? #8ab4ff : piece-ta.has-hover ? #8ab4ff80 : transparent;
+                                            }
+                                            piece-ta := TouchArea {
+                                                enabled: root.decor && piece.at >= 0;
+                                                mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                                                pointer-event(e) => {
+                                                    if (e.kind == PointerEventKind.down) {
+                                                        preview.sel = k;
+                                                        strip-focus.focus();
+                                                    }
+                                                    if (e.kind == PointerEventKind.up && self.has-hover) {
+                                                        root.changed("decor_items");
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.pressed) {
+                                                        // the piece's new middle, as a share of the taskbar
+                                                        root.decor-at[k] = clamp((piece.x + self.mouse-x - self.pressed-x + piece.width / 2) / strip.width, 0, 1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // put pieces up or take them away
+                            Rectangle {
+                                min-height: 150px;
+                                opacity: root.decor ? 1 : 0.45;
+                                Rectangle { x: 16px; y: 0; width: parent.width - 32px; height: 1px; background: S.hairline; }
+                                Text { x: 16px; y: 12px; text: "Add a decoration"; font-size: 13px; font-weight: 600; color: S.ink; }
+                                Text { x: 16px; y: 30px; text: "Each one lands in a free spot on your taskbar; drag it from there."; font-size: 12px; color: S.ink-muted; }
+                                HorizontalLayout {
+                                    x: 16px;
+                                    y: 54px;
+                                    width: parent.width - 32px;
+                                    height: 84px;
+                                    spacing: 8px;
+                                    for k in 6 : tile := Rectangle {
+                                        property <bool> on: root.decor-at[k] >= 0;
+                                        border-radius: 10px;
+                                        background: tile-ta.has-hover && root.decor ? S.surface-300 : S.surface-100;
+                                        border-width: 1.5px;
+                                        border-color: self.on ? S.primary : S.hairline;
+                                        if k < 5 : DecorArt {
+                                            kind: k;
+                                            h: k == 2 ? 24px : 38px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: 44px - self.height;
+                                        }
+                                        if k == 5 : Rectangle {
+                                            x: (parent.width - 56px) / 2;
+                                            y: 26px;
+                                            width: 56px;
+                                            height: 10px;
+                                            Rectangle { y: 1px; height: 1px; background: #3b4152; }
+                                            for i in 5 : Rectangle {
+                                                x: i * 11px + 3px;
+                                                y: 1px + abs(sin(i * 60deg)) * 2px;
+                                                width: 5px;
+                                                height: 7px;
+                                                border-radius: 2.5px;
+                                                background: [#f3cf4a, #fc90bc, #71bfff, #6fd087, #f99f55][i];
+                                            }
+                                        }
+                                        Text {
+                                            y: 50px;
+                                            width: parent.width;
+                                            horizontal-alignment: center;
+                                            text: ["Tree", "Snowman", "Gifts", "Candy cane", "Lantern", "Fairy lights"][k];
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: S.ink;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            y: 66px;
+                                            width: parent.width;
+                                            horizontal-alignment: center;
+                                            text: tile.on ? "On your taskbar" : "Add";
+                                            font-size: 11px;
+                                            color: tile.on ? S.positive : S.ink-muted;
+                                            overflow: elide;
+                                        }
+                                        tile-ta := TouchArea {
+                                            enabled: root.decor;
+                                            clicked => { root.decor-toggle(k); }
+                                        }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "When they show";
+                                desc: root.decor-when == 0
+                                    ? "They come out with the snow and go when it stops."
+                                    : root.decor-when == 1
+                                    ? "Every day from 1 to 31 December, snowing or not."
+                                    : "All year round, until you turn them off.";
+                                saved: root.saved-key == "decor_when";
+                                Segmented {
+                                    options: ["While it snows", "In December", "Always"];
+                                    enabled: root.decor;
+                                    current <=> root.decor-when;
+                                    selected => { root.changed("decor_when"); }
+                                }
+                            }
+                            Row {
+                                name: "Size";
+                                desc: root.decor-size == 0
+                                    ? "A small accent along the edge, well below the taskbar’s icons."
+                                    : root.decor-size == 1
+                                    ? "Easier to see: the tree stands a little shorter than the taskbar."
+                                    : "The tree stands about as tall as the taskbar.";
+                                saved: root.saved-key == "decor_size";
+                                Segmented {
+                                    options: ["Small", "Medium", "Large"];
+                                    enabled: root.decor;
+                                    current <=> root.decor-size;
+                                    selected => { root.changed("decor_size"); }
+                                }
+                            }
+                            Row {
+                                name: "Twinkling lights";
+                                desc: root.decor-twinkle
+                                    ? "The tree’s lights and the fairy lights twinkle, and the lantern’s flame flickers."
+                                    : "Every light glows steadily.";
+                                saved: root.saved-key == "decor_twinkle";
+                                Toggle { checked <=> root.decor-twinkle; enabled: root.decor; toggled => { root.changed("decor_twinkle"); } }
+                            }
+                            Row {
+                                name: "Mochi stops by";
+                                desc: "On a taskbar walk, Mochi stops to look at each decoration and hops over the gifts.";
+                                saved: root.saved-key == "decor_mochi";
+                                Toggle { checked <=> root.decor-mochi; enabled: root.decor; toggled => { root.changed("decor_mochi"); } }
+                            }
+                        }
+                    }
+
                     // ======== Appearance ========
                     if root.page == 1 : VerticalLayout {
                         spacing: 8px;
@@ -1003,6 +1616,35 @@ export component SettingsWindow inherits Window {
                                     font-size: 12px;
                                     color: S.ink-muted;
                                     wrap: word-wrap;
+                                }
+                                if root.look == 1 && root.glass-warn : Rectangle {
+                                    border-radius: 8px;
+                                    background: S.orange.with-alpha(0.14);
+                                    border-width: 1px;
+                                    border-color: S.orange.with-alpha(0.5);
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        padding-left: 12px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            LineIcon {
+                                                width: 16px;
+                                                height: 16px;
+                                                d: "M12 3 2 20h20L12 3zM12 10v4M12 17h.01";
+                                                ink: S.orange;
+                                                weight: 2px;
+                                            }
+                                        }
+                                        warn-text := Text {
+                                            text: "Liquid Glass does more work than the other themes. Islo copies the screen behind the island whenever a window moves, and redraws the glass as it animates. With hardware acceleration the graphics card does that work, but Islo uses about 12 MB more memory (about 40 MB more while this window is open). On a laptop, expect a little more battery use.";
+                                            font-size: 12px;
+                                            color: S.ink;
+                                            wrap: word-wrap;
+                                            // Slint doesn't grow a layout for wrapped text (see Row)
+                                            min-height: max(1, ceil(self.text.character-count * 5.6px / max(1px, self.width))) * 16px;
+                                        }
+                                    }
                                 }
                             }
                             Row {
@@ -1070,6 +1712,14 @@ export component SettingsWindow inherits Window {
                                         horizontal-alignment: right;
                                     }
                                 }
+                            }
+                            Row {
+                                name: "Hardware acceleration";
+                                desc: root.glass-gpu
+                                    ? "The graphics card draws the glass, and this window bends and lights what’s behind it like the island does. Uses about 12 MB more memory, about 40 MB more while this window is open."
+                                    : "The processor draws the island’s glass, and this window uses Windows’ blur. Uses less memory, more processor while the island moves.";
+                                saved: root.saved-key == "gpu";
+                                Toggle { checked <=> root.glass-gpu; toggled => { root.changed("gpu"); } }
                             }
                             Row {
                                 name: "Glass in this window";
@@ -1509,6 +2159,136 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Rectangle { height: 4px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            GroupTitle { text: "Wardrobe"; }
+                            Badge { }
+                        }
+                        Card {
+                            Row {
+                                first: true;
+                                name: "Outfit";
+                                desc: root.pet-dress-snow ? "Mochi wears it while snow is falling (Settings › Snow), and takes it off when the snow stops." : "Mochi wears it all the time.";
+                                min-h: 112px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: end;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: "Take it all off";
+                                            clicked => {
+                                                root.pet-hat = 0;
+                                                root.pet-neck = 0;
+                                                root.pet-coat = 0;
+                                                root.pet-feet = 0;
+                                                root.changed("wear");
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 96px;
+                                        height: 96px;
+                                        border-radius: 12px;
+                                        background: #7a7a7a;
+                                        Mochi {
+                                            x: 12px;
+                                            y: 10px;
+                                            width: 72px;
+                                            height: 72px;
+                                            head: root.pet-body;
+                                            eyes: root.pet-eyes;
+                                            hat: root.pet-hat;
+                                            neck: root.pet-neck;
+                                            coat: root.pet-coat;
+                                            feet: root.pet-feet;
+                                            hat-color: root.pet-hat-color;
+                                            neck-color: root.pet-neck-color;
+                                            coat-color: root.pet-coat-color;
+                                            feet-color: root.pet-feet-color;
+                                        }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "Hat";
+                                desc: "A beanie lets its ears poke through.";
+                                saved: root.saved-key == "wear";
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Segmented {
+                                        options: ["None", "Beanie", "Earmuffs"];
+                                        current <=> root.pet-hat;
+                                        selected => { root.changed("wear"); }
+                                    }
+                                    if root.pet-hat != 0 : DotPicker {
+                                        current <=> root.pet-hat-color;
+                                        picked => { root.changed("wear"); }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "Neck";
+                                desc: "A scarf, one end hanging.";
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Segmented {
+                                        options: ["None", "Scarf"];
+                                        current <=> root.pet-neck;
+                                        selected => { root.changed("wear"); }
+                                    }
+                                    if root.pet-neck != 0 : DotPicker {
+                                        current <=> root.pet-neck-color;
+                                        picked => { root.changed("wear"); }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "Coat";
+                                desc: "Covers Mochi below the eyes.";
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Segmented {
+                                        options: ["None", "Puffer", "Sweater"];
+                                        current <=> root.pet-coat;
+                                        selected => { root.changed("wear"); }
+                                    }
+                                    if root.pet-coat != 0 : DotPicker {
+                                        current <=> root.pet-coat-color;
+                                        picked => { root.changed("wear"); }
+                                    }
+                                }
+                            }
+                            Row {
+                                name: "Feet";
+                                desc: "Snow boots, for walking on the taskbar.";
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Segmented {
+                                        options: ["None", "Boots"];
+                                        current <=> root.pet-feet;
+                                        selected => { root.changed("wear"); }
+                                    }
+                                    if root.pet-feet != 0 : DotPicker {
+                                        current <=> root.pet-feet-color;
+                                        picked => { root.changed("wear"); }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { height: 4px; }
+                        GroupTitle { text: "Winter"; }
+                        Card {
+                            Row {
+                                first: true;
+                                name: "Dress for the snow";
+                                desc: root.pet-dress-snow ? "Mochi puts the outfit on while snow is falling and takes it off when it stops." : "Off: Mochi wears the outfit all the time.";
+                                saved: root.saved-key == "dresssnow";
+                                Toggle { checked <=> root.pet-dress-snow; toggled => { root.changed("dresssnow"); } }
+                            }
+                        }
+                        Rectangle { height: 4px; }
                         GroupTitle { text: "Out and about"; }
                         Card {
                             Row {
@@ -1547,9 +2327,26 @@ export component SettingsWindow inherits Window {
                             }
                             Row {
                                 name: "Pet and carry Mochi";
-                                desc: "Stroke Mochi back and forth to pet it. Press and drag it to carry it around the island.";
+                                desc: "Stroke Mochi back and forth to pet it. Press and drag it to carry it anywhere on the screen: let go and it lands on the island or the taskbar, whichever is nearer.";
                                 saved: root.saved-key == "touch";
                                 Toggle { checked <=> root.pet-touch; toggled => { root.changed("touch"); } }
+                            }
+                            Row {
+                                name: "Walk on the taskbar";
+                                desc: "Now and then Mochi climbs out of the island, walks along the top of your taskbar and heads home. When it snows, it walks the drift and leaves footprints. Needs the taskbar at the bottom of the screen.";
+                                saved: root.saved-key == "petwalk";
+                                Toggle { checked <=> root.pet-walk; toggled => { root.changed("petwalk"); } }
+                            }
+                            Row {
+                                name: "Taskbar walks";
+                                desc: root.pet-walk ? "About every 20, 8 or 3 minutes." : "Turn on Walk on the taskbar to change this.";
+                                saved: root.saved-key == "petwalkoften";
+                                Segmented {
+                                    options: ["Rarely", "Sometimes", "Often"];
+                                    enabled: root.pet-walk;
+                                    current <=> root.pet-walk-often;
+                                    selected => { root.changed("petwalkoften"); }
+                                }
                             }
                         }
                         Rectangle { height: 4px; }
@@ -1699,6 +2496,11 @@ export component SettingsWindow inherits Window {
                                 name: "Release notes";
                                 desc: "See what changed in each version on GitHub.";
                                 Button { text: "Open"; clicked => { root.open-releases(); } }
+                            }
+                            Row {
+                                name: "What’s new in " + root.version;
+                                desc: "A short tour of the new things, under the island.";
+                                Button { text: "Show me"; clicked => { root.show-tour(); } }
                             }
                         }
                         Rectangle { height: 4px; }

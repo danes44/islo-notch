@@ -106,6 +106,41 @@ pub struct Config {
     pub glass_frost: i32,   // Liquid Glass blur, 0..100 %
     pub glass_window: bool, // Liquid Glass dresses the Settings window too
     pub glass_saver: bool,  // battery saver switches Liquid Glass to Still
+    pub glass_gpu: bool,    // Liquid Glass drawn on the graphics card (and Settings bends too); snow needs it
+    // snow (1.3)
+    pub snow: bool,         // flakes fall over the desktop and settle in drifts
+    pub snow_amount: i32,   // 0 light, 1 snowy, 2 blizzard
+    pub snow_wind: i32,     // 0 still, 1 breeze, 2 gusty
+    pub snow_speed: i32,    // how fast flakes fall: 0 slow, 1 normal, 2 fast
+    pub snow_taskbar: bool, // drifts on the taskbar
+    pub snow_windows: bool, // drifts on the tops of windows
+    pub snow_icons: bool,   // drifts on desktop icons
+    pub snow_sweep: bool,   // the pointer brushes drifts away and pushes flakes aside
+    pub snow_intro: bool,   // the island has told you about snow once
+    pub tour_seen: String,  // the last version whose "What's new" tour you've had
+    pub snow_where: i32,    // 0 in front of windows, 1 on the desktop only (behind apps)
+    pub snow_fullscreen: bool, // full-screen and borderless programs cover the snow
+    pub snow_focus: bool,      // no flakes in front of the window you're using
+    pub snow_max_clear: bool,  // ... a maximized one too (off: snow falls in front of it)
+    // Mochi's wardrobe (1.3)
+    pub pet_hat: i32,        // 0 none, 1 beanie, 2 earmuffs
+    pub pet_neck: i32,       // 0 none, 1 scarf
+    pub pet_coat: i32,       // 0 none, 1 puffer jacket, 2 knit sweater
+    pub pet_feet: i32,       // 0 none, 1 snow boots
+    pub pet_hat_color: u32,  // 0xRRGGBB
+    pub pet_neck_color: u32,
+    pub pet_coat_color: u32,
+    pub pet_feet_color: u32,
+    pub pet_dress_snow: bool, // wear the outfit only while it snows (off: always)
+    pub pet_walk: bool,       // walk the taskbar's snow drift now and then
+    pub pet_walk_often: i32,  // 0 rarely, 1 sometimes, 2 often
+    // winter decorations on the taskbar (Settings › Snow › Decorations)
+    pub decor: bool,          // decorate the taskbar
+    pub decor_items: String,  // what stands where: "tree@0.070,gifts@0.110,lights" (see decor.rs)
+    pub decor_when: i32,      // 0 while it snows, 1 in December, 2 always
+    pub decor_size: i32,      // 0 small, 1 medium, 2 large
+    pub decor_twinkle: bool,  // the lights twinkle (off: they glow steadily)
+    pub decor_mochi: bool,    // Mochi stops at them on its walks and hops the gifts
 }
 
 impl Default for Config {
@@ -173,6 +208,38 @@ impl Default for Config {
             glass_frost: 40,
             glass_window: true,
             glass_saver: true,
+            glass_gpu: true,
+            snow: false,
+            snow_amount: 1,
+            snow_wind: 1,
+            snow_speed: 1,
+            snow_taskbar: true,
+            snow_windows: true,
+            snow_icons: true,
+            snow_sweep: true,
+            snow_intro: false,
+            tour_seen: String::new(),
+            snow_where: 0,
+            snow_fullscreen: true,
+            snow_focus: true,
+            snow_max_clear: false,
+            decor: true,
+            decor_items: crate::decor::DEFAULT_ITEMS.into(),
+            decor_when: 0,
+            decor_size: 0,
+            decor_twinkle: true,
+            decor_mochi: true,
+            pet_hat: 1,
+            pet_neck: 1,
+            pet_coat: 1,
+            pet_feet: 1,
+            pet_hat_color: 0xfc90bc,
+            pet_neck_color: 0x71bfff,
+            pet_coat_color: 0xf99f55,
+            pet_feet_color: 0x6fd087,
+            pet_dress_snow: true,
+            pet_walk: true,
+            pet_walk_often: 1,
         }
     }
 }
@@ -286,6 +353,38 @@ impl Config {
                 "glass_frost" => c.glass_frost = i(40).clamp(0, 100),
                 "glass_window" => c.glass_window = b,
                 "glass_saver" => c.glass_saver = b,
+                "glass_gpu" => c.glass_gpu = b,
+                "snow" => c.snow = b,
+                "snow_amount" => c.snow_amount = i(1).clamp(0, 2),
+                "snow_wind" => c.snow_wind = i(1).clamp(0, 2),
+                "snow_speed" => c.snow_speed = i(1).clamp(0, 2),
+                "snow_taskbar" => c.snow_taskbar = b,
+                "snow_windows" => c.snow_windows = b,
+                "snow_icons" => c.snow_icons = b,
+                "snow_sweep" => c.snow_sweep = b,
+                "snow_intro" => c.snow_intro = b,
+                "tour_seen" => c.tour_seen = v.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').take(16).collect(),
+                "snow_where" => c.snow_where = i(0).clamp(0, 1),
+                "snow_fullscreen" => c.snow_fullscreen = b,
+                "snow_focus" => c.snow_focus = b,
+                "snow_max_clear" => c.snow_max_clear = b,
+                "decor" => c.decor = b,
+                "decor_items" => c.decor_items = crate::decor::clean(v),
+                "decor_when" => c.decor_when = i(0).clamp(0, 2),
+                "decor_size" => c.decor_size = i(0).clamp(0, 2),
+                "decor_twinkle" => c.decor_twinkle = b,
+                "decor_mochi" => c.decor_mochi = b,
+                "pet_hat" => c.pet_hat = i(1).clamp(0, 2),
+                "pet_neck" => c.pet_neck = i(1).clamp(0, 1),
+                "pet_coat" => c.pet_coat = i(1).clamp(0, 2),
+                "pet_feet" => c.pet_feet = i(1).clamp(0, 1),
+                "pet_hat_color" => c.pet_hat_color = hex(v, 0xfc90bc),
+                "pet_neck_color" => c.pet_neck_color = hex(v, 0x71bfff),
+                "pet_coat_color" => c.pet_coat_color = hex(v, 0xf99f55),
+                "pet_feet_color" => c.pet_feet_color = hex(v, 0x6fd087),
+                "pet_dress_snow" => c.pet_dress_snow = b,
+                "pet_walk" => c.pet_walk = b,
+                "pet_walk_often" => c.pet_walk_often = i(1).clamp(0, 2),
                 _ => {}
             }
         }
@@ -359,7 +458,7 @@ impl Config {
         );
         let text = text
             + &format!(
-                "clock={}\nkeep_open={}\nsoft_shadow={}\nmedia_rest={}\nlyric_align={}\npet_touch={}\ngames={}\ngames_online={}\ngame_level={}\ntaskbar={}\ntaskbar_al={}\ntaskbar_back_edge={}\ntaskbar_back_pos={:.3}\nart_tint={}\nisland_style={}\nglass_tint=#{:06x}\nglass_live={}\nlook={}\naccent={}\nglass_frost={}\nglass_window={}\nglass_saver={}\n",
+                "clock={}\nkeep_open={}\nsoft_shadow={}\nmedia_rest={}\nlyric_align={}\npet_touch={}\ngames={}\ngames_online={}\ngame_level={}\ntaskbar={}\ntaskbar_al={}\ntaskbar_back_edge={}\ntaskbar_back_pos={:.3}\nart_tint={}\nisland_style={}\nglass_tint=#{:06x}\nglass_live={}\nlook={}\naccent={}\nglass_frost={}\nglass_window={}\nglass_saver={}\nglass_gpu={}\nsnow={}\nsnow_amount={}\nsnow_wind={}\nsnow_taskbar={}\nsnow_windows={}\nsnow_icons={}\nsnow_sweep={}\nsnow_intro={}\nsnow_where={}\nsnow_fullscreen={}\npet_hat={}\npet_neck={}\npet_coat={}\npet_feet={}\npet_hat_color=#{:06x}\npet_neck_color=#{:06x}\npet_coat_color=#{:06x}\npet_feet_color=#{:06x}\npet_dress_snow={}\npet_walk={}\npet_walk_often={}\nsnow_speed={}\nsnow_focus={}\nsnow_max_clear={}\ndecor={}\ndecor_items={}\ndecor_when={}\ndecor_size={}\ndecor_twinkle={}\ndecor_mochi={}\ntour_seen={}\n",
                 self.clock,
                 b(self.keep_open),
                 b(self.soft_shadow),
@@ -382,6 +481,38 @@ impl Config {
                 self.glass_frost,
                 b(self.glass_window),
                 b(self.glass_saver),
+                b(self.glass_gpu),
+                b(self.snow),
+                self.snow_amount,
+                self.snow_wind,
+                b(self.snow_taskbar),
+                b(self.snow_windows),
+                b(self.snow_icons),
+                b(self.snow_sweep),
+                b(self.snow_intro),
+                self.snow_where,
+                b(self.snow_fullscreen),
+                self.pet_hat,
+                self.pet_neck,
+                self.pet_coat,
+                self.pet_feet,
+                self.pet_hat_color,
+                self.pet_neck_color,
+                self.pet_coat_color,
+                self.pet_feet_color,
+                b(self.pet_dress_snow),
+                b(self.pet_walk),
+                self.pet_walk_often,
+                self.snow_speed,
+                b(self.snow_focus),
+                b(self.snow_max_clear),
+                b(self.decor),
+                self.decor_items,
+                self.decor_when,
+                self.decor_size,
+                b(self.decor_twinkle),
+                b(self.decor_mochi),
+                self.tour_seen,
             );
         let path = Self::path();
         let tmp = path.with_extension("ini.tmp");
@@ -470,6 +601,38 @@ mod tests {
             glass_frost: 75,
             glass_window: false,
             glass_saver: false,
+            glass_gpu: false,
+            snow: true,
+            snow_amount: 2,
+            snow_wind: 2,
+            snow_speed: 0,
+            snow_taskbar: false,
+            snow_windows: false,
+            snow_icons: false,
+            snow_sweep: false,
+            snow_intro: true,
+            tour_seen: "1.3".into(),
+            snow_where: 1,
+            snow_fullscreen: false,
+            snow_focus: false,
+            snow_max_clear: true,
+            pet_hat: 2,
+            pet_neck: 0,
+            pet_coat: 2,
+            pet_feet: 0,
+            pet_hat_color: 0x123456,
+            pet_neck_color: 0x234567,
+            pet_coat_color: 0x345678,
+            pet_feet_color: 0x456789,
+            pet_dress_snow: false,
+            pet_walk: false,
+            pet_walk_often: 2,
+            decor: false,
+            decor_items: "snowman@0.500,cane@0.540".into(),
+            decor_when: 2,
+            decor_size: 1,
+            decor_twinkle: false,
+            decor_mochi: false,
         }
     }
 

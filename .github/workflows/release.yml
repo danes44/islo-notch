@@ -6,7 +6,8 @@
 #
 # GitHub then builds Islo on Windows (release.ps1), creates the release
 # "Islo 0.3.9" with Islo.exe (what new users download and the in-app updater
-# fetches), and lists the commits since the last tag as release notes.
+# fetches), with releases/0.3.9.md as its notes (or, without that file, the
+# commits since the last tag).
 # Every Islo 0.3.8 or newer picks it up within a day.
 #
 # If you already made the release on GitHub for that tag (by hand, or as a
@@ -62,9 +63,14 @@ jobs:
           name: islo-dist
           path: dist/
 
-      - name: Release notes (commits since the last tag)
+      - name: Release notes (releases/<version>.md, else the commits since the last tag)
         if: github.ref_type == 'tag'
         run: |
+          $written = "releases/$env:VERSION.md"
+          if (Test-Path $written) {
+            Copy-Item $written notes.md
+            exit 0
+          }
           $prev = git describe --tags --abbrev=0 "${{ github.ref_name }}^" 2>$null
           $range = if ($prev) { "$prev..${{ github.ref_name }}" } else { "${{ github.ref_name }}" }
           $notes = git log $range --no-merges --pretty="- %s"

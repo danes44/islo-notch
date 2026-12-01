@@ -1,0 +1,266 @@
+// "What's new": a short tour of Islo's new things, shown once after an
+// update (and again from Settings › About). A small dark card under the
+// island: a picture and a few words per step, Back / Next, and Skip on
+// every step. Rust places it and shows it.
+
+import { Mochi, PetWear } from "icons.slint";
+import { DecorArt, DecorTick } from "decor.slint";
+
+component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    callback clicked;
+    height: 32px;
+    width: label.preferred-width + 28px;
+    border-radius: 16px;
+    background: root.primary ? (ta.pressed ? #d6d6d6 : ta.has-hover ? #ececec : #f5f5f5) : (ta.has-hover ? #2a2a2a : transparent);
+    animate background { duration: 90ms; }
+    label := Text {
+        text: root.text;
+        color: root.primary ? #000000 : #c9c9c9;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// a mini desktop: the window you're using stays clear of snow
+component SnowPicture inherits Rectangle {
+    border-radius: 12px;
+    clip: true;
+    background: #2d4a72;
+    Rectangle { x: 18px; y: 18px; width: 120px; height: 78px; border-radius: 6px; background: #3b3e47;
+        Rectangle { height: 12px; y: 0; background: #4a4e59; }
+        Rectangle { x: 12px; y: 26px; width: 60px; height: 5px; border-radius: 2.5px; background: #5a5f6c; }
+        Rectangle { x: 12px; y: 38px; width: 84px; height: 5px; border-radius: 2.5px; background: #5a5f6c; }
+    }
+    // the one you're using: outlined, a caret blinking in it
+    Rectangle { x: 112px; y: 42px; width: 150px; height: 92px; border-radius: 6px; background: #3b3e47; border-width: 2px; border-color: #8a9dff;
+        Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: 11px; background: #8a9dff40; }
+        Rectangle { x: 14px; y: 28px; width: 70px; height: 5px; border-radius: 2.5px; background: #5a5f6c; }
+        Rectangle { x: 14px; y: 40px; width: 100px; height: 5px; border-radius: 2.5px; background: #5a5f6c; }
+        Rectangle { x: 14px; y: 52px; width: 44px; height: 5px; border-radius: 2.5px; background: #5a5f6c; }
+        Rectangle { x: 60px; y: 49px; width: 1.5px; height: 11px; background: #f5f5f5; opacity: mod(DecorTick.tick, 8) < 4 ? 1 : 0; }
+    }
+    Rectangle { y: parent.height - 14px; height: 14px; background: #141418; }
+    // flakes everywhere but over that window
+    for f in [
+        { x: 10, y: 12 }, { x: 46, y: 6 }, { x: 80, y: 20 }, { x: 150, y: 10 }, { x: 196, y: 24 }, { x: 236, y: 8 },
+        { x: 270, y: 30 }, { x: 290, y: 62 }, { x: 24, y: 104 }, { x: 70, y: 120 }, { x: 96, y: 98 }, { x: 280, y: 112 },
+        { x: 40, y: 60 }, { x: 132, y: 30 }, { x: 214, y: 34 }, { x: 300, y: 92 }, { x: 8, y: 84 }, { x: 60, y: 34 },
+    ] : Rectangle {
+        x: f.x * 1px;
+        y: mod(f.y + DecorTick.tick * 2, 140) * 1px - 6px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff;
+        // (behind the window you're using)
+        opacity: self.x > 108px && self.x < 266px && self.y > 38px && self.y < 138px ? 0 : 0.9;
+    }
+}
+
+// a stretch of taskbar with the decorations on its top edge
+component DecorPicture inherits Rectangle {
+    border-radius: 12px;
+    clip: true;
+    background: #1b2a44;
+    Rectangle { y: parent.height - 40px; height: 40px; background: #1c1c1c;
+        HorizontalLayout { alignment: center; spacing: 8px; padding-top: 10px; padding-bottom: 10px;
+            Rectangle { width: 20px; border-radius: 3px; background: #4cc2ff; }
+            Rectangle { width: 100px; border-radius: 10px; background: #2b2b2b; }
+            for c in [#e8b33c, #3b82c4, #4caf72] : Rectangle { width: 20px; border-radius: 5px; background: c; }
+        }
+    }
+    Rectangle { y: parent.height - 46px; height: 7px; border-radius: 3.5px; background: #f7f9fc; }
+    DecorArt { kind: 0; h: 74px; x: 26px; y: parent.height - 40px - self.height + 2px; }
+    DecorArt { kind: 2; h: 30px; x: 84px; y: parent.height - 40px - self.height + 2px; }
+    DecorArt { kind: 4; h: 44px; x: 150px; y: parent.height - 40px - self.height + 2px; }
+    DecorArt { kind: 1; h: 66px; x: 236px; y: parent.height - 40px - self.height + 2px; }
+    DecorArt { kind: 3; h: 42px; x: 284px; y: parent.height - 40px - self.height + 2px; }
+}
+
+export component WhatsNew inherits Window {
+    no-frame: true;
+    background: transparent;
+    title: "What's new in Islo";
+    default-font-family: "Segoe UI Variable Text";
+    width: 380px;
+    height: 372px;
+    in property <string> version: "1.3";
+    in property <bool> reduce-motion: false;
+    in-out property <int> step: 0;
+    property <int> steps: 5;
+    callback skip();
+    callback done();
+    callback open-snow();
+
+    card := Rectangle {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+        border-radius: 24px;
+        background: #0b0b0c;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        clip: true;
+        // block clicks from reaching whatever is under the card
+        TouchArea { }
+
+        // the picture
+        Rectangle {
+            x: 16px;
+            y: 16px;
+            width: parent.width - 32px;
+            height: 150px;
+            opacity: 1;
+            if root.step == 0 : Rectangle {
+                border-radius: 12px;
+                background: #1b2a44;
+                Mochi {
+                    width: 96px;
+                    height: 96px;
+                    x: (parent.width - self.width) / 2;
+                    y: 30px;
+                    head: #111111;
+                    eyes: #d3b63b;
+                    awake: true;
+                    face: 9;
+                    lively: !root.reduce-motion;
+                }
+            }
+            if root.step == 1 : SnowPicture { }
+            if root.step == 2 : DecorPicture { }
+            if root.step == 3 : Rectangle {
+                border-radius: 12px;
+                background: #1b2a44;
+                Rectangle { y: parent.height - 40px; height: 40px; background: #1c1c1c; }
+                Rectangle { y: parent.height - 46px; height: 7px; border-radius: 3.5px; background: #f7f9fc; }
+                DecorArt { kind: 2; h: 30px; x: 150px; y: parent.height - 40px - self.height + 2px; }
+                // Mochi mid-hop over the gifts
+                Mochi {
+                    width: 54px;
+                    height: 54px;
+                    x: 92px;
+                    y: parent.height - 40px - self.height - 26px + abs(sin(DecorTick.tick * 22deg)) * 14px;
+                    head: #111111;
+                    eyes: #d3b63b;
+                    awake: true;
+                    look-x: 0.8;
+                }
+                // the open hand: you can pick Mochi up
+                Path {
+                    x: 210px;
+                    y: 28px;
+                    width: 46px;
+                    height: 46px;
+                    viewbox-width: 32;
+                    viewbox-height: 32;
+                    fill: #ffffff;
+                    stroke: #000000;
+                    stroke-width: 2px;
+                    commands: "M11 29 Q9.5 29 9.5 24 L9.5 19 L6 15 Q4.6 13.4 5.8 12.4 Q7 11.6 8.4 13 L10 15 L10 7.5 Q10 5.4 11.6 5.4 Q13.2 5.4 13.4 7.4 L13.8 14 L13.8 5.4 Q13.8 3.4 15.7 3.4 Q17.6 3.4 17.6 5.4 L17.6 14 L18 6.6 Q18.2 4.6 19.9 4.6 Q21.6 4.6 21.6 6.8 L21.4 15 L22.4 10 Q22.8 8.2 24.3 8.4 Q25.8 8.8 25.6 10.8 L24.5 20 Q24.5 29 20 29 Z";
+                }
+            }
+            if root.step == 4 : Rectangle {
+                border-radius: 12px;
+                background: #161616;
+                // the player row: volume beside the controls
+                Rectangle { x: 18px; y: 30px; width: parent.width - 36px; height: 4px; border-radius: 2px; background: #2a2a2a;
+                    Rectangle { x: 0; width: parent.width * 0.35; height: parent.height; border-radius: 2px; background: #fc90bc; }
+                }
+                Rectangle { x: 18px; y: 64px; width: 14px; height: 10px; border-radius: 2px; background: #a3a3a3; }
+                Rectangle { x: 38px; y: 67px; width: 56px; height: 4px; border-radius: 2px; background: #2a2a2a;
+                    Rectangle { width: parent.width * 0.7; height: parent.height; border-radius: 2px; background: #f5f5f5; }
+                }
+                Rectangle { x: (parent.width - 40px) / 2; y: 49px; width: 40px; height: 40px; border-radius: 20px; background: #2a2a2a;
+                    Rectangle { x: 15px; y: 13px; width: 4px; height: 14px; background: #f5f5f5; }
+                    Rectangle { x: 22px; y: 13px; width: 4px; height: 14px; background: #f5f5f5; }
+                }
+                // a notification with its app's icon, bigger
+                Rectangle { x: 18px; y: 102px; width: 36px; height: 36px; border-radius: 11px; background: #2a2a2a;
+                    Rectangle { x: 7px; y: 7px; width: 22px; height: 22px; border-radius: 11px; background: #4caf72; }
+                }
+                Rectangle { x: 64px; y: 108px; width: 120px; height: 6px; border-radius: 3px; background: #f5f5f5; }
+                Rectangle { x: 64px; y: 122px; width: 180px; height: 5px; border-radius: 2.5px; background: #6a6a6a; }
+            }
+        }
+
+        // the words
+        Text {
+            x: 20px;
+            y: 182px;
+            width: parent.width - 40px;
+            text: root.step == 0 ? "What’s new in Islo " + root.version
+                : root.step == 1 ? "Snow keeps off your window"
+                : root.step == 2 ? "Decorations on your taskbar"
+                : root.step == 3 ? "Pick Mochi up"
+                : "Calmer player, clearer icons";
+            color: #f5f5f5;
+            font-size: 18px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            x: 20px;
+            y: 212px;
+            width: parent.width - 40px;
+            height: 72px;
+            text: root.step == 0 ? "A winter update. Here’s a quick look at what’s new; skip it any time."
+                : root.step == 1 ? "Flakes pass behind the window you’re using, and keep falling over the rest. You choose whether a maximized window stays clear too (Settings › Snow)."
+                : root.step == 2 ? "A tree, a snowman, gifts, a lantern and fairy lights stand on your taskbar while it snows. Drag them where you like, and pick a size in Settings › Snow."
+                : root.step == 3 ? "An open hand shows what you can grab: Mochi and the decorations. On its walks, Mochi stops at each one and hops over the gifts."
+                : "Volume now sits beside the play buttons, so it’s never mistaken for the song’s progress. Notification icons are bigger, and no words ever overlap.";
+            color: #a3a3a3;
+            font-size: 13px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        // dots, Skip, Back / Next
+        HorizontalLayout {
+            x: 16px;
+            y: parent.height - 48px;
+            width: parent.width - 32px;
+            height: 32px;
+            spacing: 6px;
+            if root.step < root.steps - 1 : TextButton { text: "Skip"; clicked => { root.skip(); } }
+            if root.step == root.steps - 1 : TextButton { text: "Open Snow settings"; clicked => { root.open-snow(); } }
+            Rectangle {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    for i in root.steps : Rectangle {
+                        y: 13px;
+                        width: i == root.step ? 16px : 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: i == root.step ? #f5f5f5 : #4a4a4a;
+                        animate width { duration: root.reduce-motion ? 0ms : 180ms; }
+                    }
+                }
+            }
+            if root.step > 0 : TextButton { text: "Back"; clicked => { root.step -= 1; } }
+            TextButton {
+                primary: true;
+                text: root.step == root.steps - 1 ? "Done" : root.step == 0 ? "Show me" : "Next";
+                clicked => {
+                    if (root.step == root.steps - 1) {
+                        root.done();
+                    } else {
+                        root.step += 1;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@
 // the *content*: quick fades that only run for a moment after a state change,
 // so nothing renders while the island sits still.
 
-import { Icon, LineIcon, Icons, Mochi } from "icons.slint";
+import { Icon, LineIcon, Icons, Mochi, PetWear } from "icons.slint";
 
 // ---- design tokens (island-* are fixed: the island is always dark) ----
 // The island's colors. Rust sets `look` from Settings > Theme and Mode:
@@ -188,23 +188,30 @@ component IslandButton inherits Rectangle {
     }
 }
 
-// Pill-shaped text button ("Clear shelf").
+// Pill-shaped text button ("Clear shelf"). As wide as its words; in a row
+// that's short of room it gives way and its words shorten with "…". (Outside
+// a row, give it `width: self.preferred-width`.)
 component PillButton inherits Rectangle {
     in property <string> text;
     callback clicked;
     height: 32px;
-    width: label.preferred-width + 32px;
+    preferred-width: label.preferred-width + 32px;
+    min-width: min(self.preferred-width, 64px);
+    max-width: self.preferred-width;
+    horizontal-stretch: 0;
     border-radius: 16px;
     background: ta.has-hover || ta.pressed ? T.tile-hover : T.tile;
     animate background { duration: 90ms; }
     label := Text {
+        x: 12px;
         text: root.text;
         color: T.ink;
         font-size: 12px;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
-        width: parent.width;
+        overflow: elide;
+        width: parent.width - 24px;
         height: parent.height;
     }
     ta := TouchArea {
@@ -463,6 +470,8 @@ component PetGrab inherits Stroker {
     callback put-down(length, length);
     callback poked();
     property <bool> carried;
+    // an open hand over Mochi (pet it, or press and pull to carry it), closed while you hold it
+    mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
     pointer-event(e) => {
         if (e.kind == PointerEventKind.down) {
             self.carried = false;
@@ -572,6 +581,11 @@ component PetGlyph inherits Rectangle {
         mouth: root.look ? PetSkin.mouth : 0;
         crumbs: root.look && PetSkin.crumbs;
         hearts: root.look && PetSkin.hearts;
+        // a visiting pet comes in its own clothes (none, for now), not ours
+        hat: root.look ? PetWear.hat : 0;
+        neck: root.look ? PetWear.neck : 0;
+        coat: root.look ? PetWear.coat : 0;
+        feet: root.look ? PetWear.feet : 0;
     }
 }
 
@@ -656,12 +670,15 @@ component Layer inherits Rectangle {
     visible: self.opacity > 0.01;
 }
 
-// Text styles
+// Text styles. Both shorten with "…" when there isn't room (min-width 0),
+// so a row of them can never push one word into the next.
 component Label inherits Text {
     color: T.ink;
     font-size: 12px;
     font-weight: 600;
     vertical-alignment: center;
+    overflow: elide;
+    min-width: 0px;
 }
 
 component Muted inherits Text {
@@ -669,6 +686,8 @@ component Muted inherits Text {
     font-size: 12px;
     font-weight: 600;
     vertical-alignment: center;
+    overflow: elide;
+    min-width: 0px;
 }
 
 export component Island inherits Window {
@@ -724,6 +743,8 @@ export component Island inherits Window {
     in property <length> peek-fx: 0px;
     in property <length> peek-fy: 0px;
     in property <bool> peek-landing: false;
+    // carried out of this window (a window of its own follows the pointer over the whole screen)
+    in property <bool> peek-away: false;
     // picked up out of the pill or the Pet tab: Mochi is outside, so those spots stay empty
     in property <bool> pet-out: false;
     in property <bool> pet-touch: true;
@@ -807,6 +828,29 @@ export component Island inherits Window {
     in property <bool> soft-shadow: true;
     // taskbar mode: a notch as tall as the taskbar, no shadow
     in property <bool> in-taskbar: false;
+    // The resting pill's content, measured: how wide it wants to be (Rust
+    // sizes the pill from this, up to the maximum), and whether it's too
+    // narrow even with every word shortened (pieces would be cut off at the
+    // edge; the tests check it never is).
+    out property <length> compact-need: root.row-pref(root.compact-kind);
+    out property <bool> compact-squeezed: root.mode == 1 ? hud-row.min-width > root.pill-w + 0.5px
+        : root.row-min(root.compact-kind) > root.pill-w + 0.5px;
+    callback compact-need-changed();
+    changed compact-need => { root.compact-need-changed(); }
+    pure function row-pref(k: int) -> length {
+        k == 19 ? glance-row.preferred-width : k == 1 ? media-row.preferred-width : k == 2 || k == 3 ? shelf-row.preferred-width
+            : k == 4 ? kept-row.preferred-width : k == 5 ? charge-row.preferred-width : k == 6 ? low-row.preferred-width
+            : k == 20 ? snow-row.preferred-width : k == 7 ? error-row.preferred-width : k == 16 || k == 17 || k == 18 ? note-row.preferred-width
+            : k == 14 || k == 15 ? pet-row.preferred-width : k == 8 || k == 12 ? timer-row.preferred-width
+            : k == 9 || k == 10 ? privacy-row.preferred-width : k == 11 ? focus-row.preferred-width : 0px
+    }
+    pure function row-min(k: int) -> length {
+        k == 19 ? glance-row.min-width : k == 1 ? media-row.min-width : k == 2 || k == 3 ? shelf-row.min-width
+            : k == 4 ? kept-row.min-width : k == 5 ? charge-row.min-width : k == 6 ? low-row.min-width
+            : k == 20 ? snow-row.min-width : k == 7 ? error-row.min-width : k == 16 || k == 17 || k == 18 ? note-row.min-width
+            : k == 14 || k == 15 ? pet-row.min-width : k == 8 || k == 12 ? timer-row.min-width
+            : k == 9 || k == 10 ? privacy-row.min-width : k == 11 ? focus-row.min-width : 0px
+    }
     // ---- 1.0 looks ----
     // Dynamic pill: the island floats this far off the screen edge (0: a notch)
     in property <length> float-gap: 0px;
@@ -865,6 +909,7 @@ export component Island inherits Window {
     in property <string> kept-text: "1 file";
     in property <string> error-text: "Retry";
     in property <string> error-title: "Couldn't keep it";
+    in property <string> snow-text: "New";  // compact: the snow hello's right side
 
     callback press-changed(bool);
     callback clicked();
@@ -896,11 +941,11 @@ export component Island inherits Window {
     property <length> media-sp: T.soft ? 6px : 0px;
     // Soft Bento's tile: 8 px under the header (content y -2), 12 px under the play button
     property <length> media-tile-bottom: 90px - root.media-lift + root.media-sp + 40px + 12px;
-    // where the rows under the player (volume, other media) start from
+    // where the rows under the player (the other media) start from
     property <length> media-base: T.soft ? root.media-tile-bottom + 2px : 130px - root.media-lift;
-    property <length> media-h: T.soft && root.media-volume < 0 && root.media-list.length == 0
+    property <length> media-h: T.soft && root.media-list.length == 0
         ? root.media-tile-bottom - 8px // the tile is last: 8 px to the island's edge
-        : root.media-base + (root.media-volume >= 0 ? 30px : 0px) + (root.media-list.length > 0 ? 8px + min(root.media-list.length, 2) * 44px : 0px);
+        : root.media-base + (root.media-list.length > 0 ? 8px + min(root.media-list.length, 2) * 44px : 0px);
     // the tab arrows sit over the content's right edge: the top row keeps clear of them
     property <length> arrow-room: root.panels.length > 1 ? 20px : 0px;
     property <color> battery-tint: root.charging ? T.green : root.battery-level <= 20 ? T.red : T.ink;
@@ -1205,14 +1250,22 @@ export component Island inherits Window {
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
 
-            // 19 at a glance: the featured feature, then date + battery
+            // 19 at a glance: the featured feature, then date + battery.
+            // One row (nothing placed by hand), so they can never overlap: Rust
+            // sizes the pill from `compact-need`, and if even 300 px is too
+            // little, the clock shortens with "…".
             Layer {
                 on: compact.on && root.compact-kind == 19;
                 fade-in: root.quick;
                 fade-out: root.instant;
+                glance-row := HorizontalLayout {
+                padding-left: root.pad-x;
+                padding-right: root.in-taskbar ? root.pad-x : 10px;
+                spacing: 8px;
                 // left: featured feature, in its own color (muted when not live)
-                Rectangle {
-                    x: root.pad-x;
+                if root.featured != 0 : Rectangle {
+                  width: 20px;
+                  Rectangle {
                     y: 8px;
                     width: 20px;
                     height: 20px;
@@ -1250,33 +1303,27 @@ export component Island inherits Window {
                         height: 16px;
                         fill: root.focus-on ? T.indigo : T.muted;
                     }
+                  }
                 }
                 // unread notifications: the apps' icons and a count, next to the featured glyph
                 if root.note-count > 0 : NoteStack {
-                    x: root.featured == 0 ? root.pad-x : root.pad-x + 28px;
                     y: 8px;
                     icons: root.note-icons;
                     count: root.note-count;
                 }
+                // the gap between the two ends
+                Rectangle { horizontal-stretch: 1; }
                 // right: clock and/or date, then the battery ring
                 // (in the taskbar they're already beside it)
-                if !root.in-taskbar : HorizontalLayout {
-                    x: parent.width - self.width - 10px;
-                    width: self.preferred-width;
-                    height: 36px;
-                    spacing: 8px;
-                    if root.clock-text != "" : Text {
-                        text: root.clock-text;
-                        color: T.ink;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                    if root.has-battery : BatteryRing {
-                        y: 7px;
-                        level: root.battery-level;
-                        tint: root.battery-tint;
-                    }
+                if !root.in-taskbar && root.clock-text != "" : Label {
+                    text: root.clock-text;
+                    horizontal-alignment: right;
+                }
+                if !root.in-taskbar && root.has-battery : BatteryRing {
+                    y: 7px;
+                    level: root.battery-level;
+                    tint: root.battery-tint;
+                }
                 }
             }
 
@@ -1285,7 +1332,7 @@ export component Island inherits Window {
                 on: compact.on && root.compact-kind == 1;
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                media-row := HorizontalLayout {
                     padding-left: root.in-taskbar ? root.art-gap : root.pad-x;
                     padding-right: root.in-taskbar ? root.art-gap + 4px : root.pad-x;
                     spacing: 8px;
@@ -1355,9 +1402,10 @@ export component Island inherits Window {
                 on: compact.on && (root.compact-kind == 2 || root.compact-kind == 3);
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                shelf-row := HorizontalLayout {
                     padding-left: root.pad-x;
                     padding-right: root.pad-x;
+                    spacing: 8px;
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 4px;
@@ -1378,9 +1426,10 @@ export component Island inherits Window {
                 on: compact.on && root.compact-kind == 4;
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                kept-row := HorizontalLayout {
                     padding-left: root.pad-x;
                     padding-right: root.pad-x;
+                    spacing: 8px;
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 4px;
@@ -1402,9 +1451,10 @@ export component Island inherits Window {
                 on: compact.on && root.compact-kind == 5;
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                charge-row := HorizontalLayout {
                     padding-left: root.pad-x;
                     padding-right: root.pad-x;
+                    spacing: 8px;
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 4px;
@@ -1430,9 +1480,10 @@ export component Island inherits Window {
                 on: compact.on && root.compact-kind == 6;
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                low-row := HorizontalLayout {
                     padding-left: root.pad-x;
                     padding-right: root.pad-x;
+                    spacing: 8px;
                     alignment: space-between;
                     Label { text: "Battery low"; }
                     BatteryRing {
@@ -1443,14 +1494,41 @@ export component Island inherits Window {
                 }
             }
 
+            // 20 snow: the one-time hello (a click opens its settings), and "On"
+            Layer {
+                on: compact.on && root.compact-kind == 20;
+                fade-in: root.quick;
+                fade-out: root.instant;
+                snow-row := HorizontalLayout {
+                    padding-left: root.pad-x;
+                    padding-right: root.pad-x;
+                    spacing: 8px;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineIcon {
+                            d: Icons.snowflake;
+                            ink: T.blue;
+                            weight: 1.8px;
+                            width: 16px;
+                            height: 16px;
+                            y: 10px;
+                        }
+                        Label { text: "Let it snow"; }
+                    }
+                    Muted { text: root.snow-text; }
+                }
+            }
+
             // 7 error
             Layer {
                 on: compact.on && root.compact-kind == 7;
                 fade-in: root.quick;
                 fade-out: root.instant;
-                HorizontalLayout {
+                error-row := HorizontalLayout {
                     padding-left: root.pad-x;
                     padding-right: root.pad-x;
+                    spacing: 8px;
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 4px;
@@ -1499,7 +1577,7 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            note-row := HorizontalLayout {
                 padding-left: root.pad-x;
                 padding-right: root.pad-x;
                 spacing: 8px;
@@ -1529,9 +1607,10 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            pet-row := HorizontalLayout {
                 padding-left: root.pad-x;
                 padding-right: root.pad-x;
+                spacing: 8px;
                 alignment: space-between;
                 HorizontalLayout {
                     spacing: 6px;
@@ -1584,9 +1663,10 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            timer-row := HorizontalLayout {
                 padding-left: root.pad-x;
                 padding-right: root.pad-x;
+                spacing: 8px;
                 alignment: space-between;
                 HorizontalLayout {
                     spacing: 6px;
@@ -1605,9 +1685,10 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            privacy-row := HorizontalLayout {
                 padding-left: root.pad-x;
                 padding-right: root.pad-x;
+                spacing: 8px;
                 alignment: space-between;
                 HorizontalLayout {
                     spacing: 6px;
@@ -1630,9 +1711,10 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            focus-row := HorizontalLayout {
                 padding-left: root.pad-x;
                 padding-right: root.pad-x;
+                spacing: 8px;
                 alignment: space-between;
                 HorizontalLayout {
                     spacing: 6px;
@@ -1650,7 +1732,7 @@ export component Island inherits Window {
             fade-out: root.instant;
             height: 36px;
             y: root.edge == 1 ? parent.height - self.height - root.inset : root.inset;
-            HorizontalLayout {
+            hud-row := HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
                 spacing: 12px;
@@ -1844,6 +1926,8 @@ export component Island inherits Window {
                     font-weight: 600;
                     vertical-alignment: center;
                     wrap: no-wrap;
+                    overflow: elide;
+                    min-width: 0px;
                 }
                 // (hidden on the battery panel itself, which shows it large)
                 if root.has-battery && root.panel != 2 : BatteryRing {
@@ -1955,18 +2039,19 @@ export component Island inherits Window {
                         background: note-ta.has-hover ? T.tile : transparent;
                         animate background { duration: root.instant; }
                         // app tile with the app's initial (design: islo-note-app)
+                        // (40 px, the icon 8 px in: Rust trims the logo's own empty margin)
                         Rectangle {
                             x: 8px;
-                            y: 12px;
-                            width: 36px;
-                            height: 36px;
+                            y: 10px;
+                            width: 40px;
+                            height: 40px;
                             border-radius: 12px;
                             background: T.tile-hover;
                             // the app's own icon (corners trimmed so square and round icons sit alike);
                             // apps Windows has no icon for keep their initial
                             if n.has-icon : Rectangle {
-                                x: 6px;
-                                y: 6px;
+                                x: 8px;
+                                y: 8px;
                                 width: 24px;
                                 height: 24px;
                                 border-radius: 6px;
@@ -1981,15 +2066,15 @@ export component Island inherits Window {
                             if !n.has-icon : Text {
                                 text: n.initial;
                                 color: n.call ? T.green : T.blue;
-                                font-size: 15px;
+                                font-size: 17px;
                                 font-weight: 600;
                             }
                         }
                         // head: app · time
                         Text {
-                            x: 56px;
+                            x: 60px;
                             y: 8px;
-                            width: parent.width - 56px - 64px;
+                            width: parent.width - 60px - 64px;
                             height: 14px;
                             text: n.call ? n.app + " · Incoming call" : n.app;
                             color: T.muted;
@@ -2010,9 +2095,9 @@ export component Island inherits Window {
                         }
                         // title and one line of body
                         Text {
-                            x: 56px;
+                            x: 60px;
                             y: 23px;
-                            width: parent.width - 56px - 12px;
+                            width: parent.width - 60px - 12px;
                             height: 17px;
                             text: n.title;
                             color: T.ink;
@@ -2022,9 +2107,9 @@ export component Island inherits Window {
                             wrap: no-wrap;
                         }
                         Text {
-                            x: 56px;
+                            x: 60px;
                             y: 40px;
-                            width: parent.width - 56px - 12px;
+                            width: parent.width - 60px - 12px;
                             height: 16px;
                             text: n.body;
                             color: T.muted;
@@ -2037,6 +2122,7 @@ export component Island inherits Window {
                     PillButton {
                         x: 0;
                         y: max(1, min(root.notes.length, 3)) * 64px + 6px;
+                        width: self.preferred-width;
                         height: 30px;
                         text: "Clear";
                         clicked => { root.notes-clear(); }
@@ -2097,10 +2183,12 @@ export component Island inherits Window {
                     Text {
                         x: root.visitor != "" ? 76px : 60px;
                         y: 4px;
+                        width: parent.width - self.x;
                         text: root.visitor != "" ? root.visitor + " is visiting" : root.pet-away ? root.pet-name + " is out" : root.pet-name;
                         color: T.ink;
                         font-size: 15px;
                         font-weight: 600;
+                        overflow: elide;
                     }
                     Text {
                         x: root.visitor != "" ? 76px : 60px;
@@ -2151,36 +2239,50 @@ export component Island inherits Window {
                             border-radius: T.tile-r;
                             background: T.tile;
                             if T.soft : GlassEdge { r: T.tile-r; }
-                            PetGlyph { x: 10px; y: 8px; width: 20px; height: 20px; awake: true; head: T.rose; tint: #000000; look: false; }
-                            Text {
-                                x: 38px;
-                                width: parent.width - 38px - 110px;
-                                height: parent.height;
-                                vertical-alignment: center;
-                                text: n.owner + "'s laptop · " + n.pet;
-                                color: T.ink;
-                                font-size: 12px;
-                                font-weight: 600;
-                                overflow: elide;
-                            }
-                            Rectangle {
-                                x: parent.width - self.width - 4px;
-                                y: 4px;
-                                width: send-lbl.preferred-width + 24px;
-                                height: 28px;
-                                border-radius: 14px;
-                                background: send-ta.has-hover ? T.tile-press : T.tile-hover;
-                                send-lbl := Text {
-                                    text: "Send " + root.pet-name;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 4px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 20px;
+                                    PetGlyph { y: 8px; width: 20px; height: 20px; awake: true; head: T.rose; tint: #000000; look: false; }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    vertical-alignment: center;
+                                    text: n.owner + "'s laptop · " + n.pet;
                                     color: T.ink;
                                     font-size: 12px;
                                     font-weight: 600;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
-                                send-ta := TouchArea { clicked => { root.pet-send(k); } }
+                                // Send: as wide as its words, up to half the row
+                                Rectangle {
+                                    preferred-width: send-lbl.preferred-width + 24px;
+                                    min-width: min(self.preferred-width, 72px);
+                                    max-width: min(self.preferred-width, 160px);
+                                    horizontal-stretch: 0;
+                                    Rectangle {
+                                        y: 4px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: send-ta.has-hover ? T.tile-press : T.tile-hover;
+                                        send-lbl := Text {
+                                            x: 12px;
+                                            width: parent.width - 24px;
+                                            height: parent.height;
+                                            text: "Send " + root.pet-name;
+                                            color: T.ink;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        send-ta := TouchArea { clicked => { root.pet-send(k); } }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2540,6 +2642,31 @@ export component Island inherits Window {
                             clicked => { root.next-track(); }
                         }
                     }
+                    // the player's app volume (like Windows' Volume mixer), beside the
+                    // controls: short and in the controls' ink, so it can't be taken for
+                    // the song's progress bar above (that one has the music's color)
+                    if root.media-volume >= 0 : Rectangle {
+                        x: 0;
+                        y: 90px - root.media-lift + root.media-sp;
+                        width: 96px;
+                        height: 40px;
+                        Icon {
+                            d: root.media-volume <= 0.001 ? Icons.speaker-mute : Icons.speaker;
+                            x: 2px;
+                            y: 13px;
+                            width: 14px;
+                            height: 14px;
+                            fill: T.muted;
+                        }
+                        VolumeSlider {
+                            x: 24px;
+                            y: 12px;
+                            width: parent.width - 24px;
+                            value: root.media-volume;
+                            fill: T.ink;
+                            changed(v) => { root.media-set-volume(v); }
+                        }
+                    }
                     // lyrics for this song: found / plain / none, tap to open
                     if root.lyric-state != 0 : LyricChip {
                         x: parent.width - self.width;
@@ -2548,44 +2675,10 @@ export component Island inherits Window {
                         tint: root.art-tint;
                         open => { root.select-panel(4); }
                     }
-                    // the player's app volume (like Windows' Volume mixer)
-                    if root.media-volume >= 0 : Rectangle {
-                        x: 0;
-                        y: root.media-base + 6px;
-                        width: parent.width;
-                        height: 24px;
-                        Icon {
-                            d: root.media-volume <= 0.001 ? Icons.speaker-mute : Icons.speaker;
-                            x: 2px;
-                            y: 5px;
-                            width: 14px;
-                            height: 14px;
-                            fill: T.muted;
-                        }
-                        VolumeSlider {
-                            x: 26px;
-                            y: 4px;
-                            width: parent.width - 26px - 44px;
-                            value: root.media-volume;
-                            fill: root.art-tint;
-                            changed(v) => { root.media-set-volume(v); }
-                        }
-                        Text {
-                            x: parent.width - 36px;
-                            width: 36px;
-                            height: parent.height;
-                            text: round(root.media-volume * 100) + "%";
-                            color: T.muted;
-                            font-size: 11px;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                        }
-                    }
-
                     // the other media, playing or paused: play / pause, volume, tap to go to it
                     if root.media-list.length > 0 : Flickable {
                         x: 0;
-                        y: root.media-base + (root.media-volume >= 0 ? 38px : 8px);
+                        y: root.media-base + 8px;
                         width: parent.width;
                         height: min(root.media-list.length, 2) * 44px;
                         content-height: root.media-list.length * 44px;
@@ -2778,6 +2871,7 @@ export component Island inherits Window {
                         PillButton {
                             x: 0;
                             y: 136px;
+                            width: min(self.preferred-width, parent.width);
                             height: 32px;
                             text: root.game-btn;
                             clicked => { root.game-new(); }
@@ -2941,6 +3035,7 @@ export component Island inherits Window {
                     PillButton {
                         x: parent.width - self.width;
                         y: 2px;
+                        width: self.preferred-width;
                         text: "Clear shelf";
                         clicked => { root.shelf-clear(); }
                     }
@@ -3100,7 +3195,7 @@ export component Island inherits Window {
 
     // Mochi while you carry it: drawn last, so it's above the island when you
     // drag it across (the peeking one sits under the island's edge).
-    if root.peek-free : Mochi {
+    if root.peek-free && !root.peek-away : Mochi {
         x: root.peek-fx - PetSkin.size / 2;
         y: root.peek-fy - PetSkin.size / 2;
         width: PetSkin.size;

@@ -28,7 +28,8 @@ pub struct Note {
     pub icon: Option<std::sync::Arc<Vec<u8>>>,
 }
 
-/// Size of the app icons read for notifications (logical px in the island: 24).
+/// Size of the app icons read for notifications (logical px in the island: 24,
+/// so this stays sharp up to 200% display scale).
 pub const ICON: u32 = 48;
 
 type Icons = std::collections::HashMap<String, Option<std::sync::Arc<Vec<u8>>>>;
@@ -37,21 +38,60 @@ type Icons = std::collections::HashMap<String, Option<std::sync::Arc<Vec<u8>>>>;
 /// shortcut), decoded once per app and kept for the session.
 fn app_icon(info: &windows::ApplicationModel::AppInfo) -> Option<std::sync::Arc<Vec<u8>>> {
     use windows::Graphics::Imaging::*;
-    let size = windows::Foundation::Size { Width: ICON as f32, Height: ICON as f32 };
+    // asked bigger than shown, so a logo that's mostly empty margin still has
+    // enough pixels once its margin is trimmed
+    let size = windows::Foundation::Size { Width: (ICON * 3) as f32, Height: (ICON * 3) as f32 };
     let stream = info.DisplayInfo().ok()?.GetLogo(size).ok()?.OpenReadAsync().ok()?.join().ok()?;
     let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
-    let t = BitmapTransform::new().ok()?;
-    t.SetScaledWidth(ICON).ok()?;
-    t.SetScaledHeight(ICON).ok()?;
-    t.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
-    let data = decoder
-        .GetPixelDataTransformedAsync(BitmapPixelFormat::Rgba8, BitmapAlphaMode::Straight, &t, ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)
-        .ok()?
-        .join()
-        .ok()?;
-    let px = data.DetachPixelData().ok()?.to_vec();
-    // an empty (fully transparent) logo is no logo
-    (px.len() == (ICON * ICON * 4) as usize && px.chunks_exact(4).any(|p| p[3] > 16)).then(|| std::sync::Arc::new(px))
+    // ICON x ICON pixels of the logo scaled to `scaled`, from (x, y)
+    let decode = |scaled: u32, x: u32, y: u32| -> Option<Vec<u8>> {
+        let t = BitmapTransform::new().ok()?;
+        t.SetScaledWidth(scaled).ok()?;
+        t.SetScaledHeight(scaled).ok()?;
+        t.SetBounds(BitmapBounds { X: x, Y: y, Width: ICON, Height: ICON }).ok()?;
+        t.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
+        let data = decoder
+            .GetPixelDataTransformedAsync(BitmapPixelFormat::Rgba8, BitmapAlphaMode::Straight, &t, ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)
+            .ok()?
+            .join()
+            .ok()?;
+        let px = data.DetachPixelData().ok()?.to_vec();
+        (px.len() == (ICON * ICON * 4) as usize).then_some(px)
+    };
+    let px = decode(ICON, 0, 0)?;
+    // the glyph fills the icon: many logos are a small mark in a wide empty
+    // margin (WhatsApp's is), which looks tiny next to the others
+    let px = match glyph_square(&px, ICON) {
+        None => return None, // an empty (fully transparent) logo is no logo
+        Some((x, y, side)) if side + 2 < ICON => {
+            let scaled = ((ICON * ICON) as f32 / side as f32).round() as u32;
+            let k = scaled as f32 / ICON as f32;
+            let (sx, sy) = ((x as f32 * k).round() as u32, (y as f32 * k).round() as u32);
+            decode(scaled, sx.min(scaled - ICON), sy.min(scaled - ICON)).unwrap_or(px)
+        }
+        Some(_) => px,
+    };
+    Some(std::sync::Arc::new(px))
+}
+
+/// The smallest square (x, y, side) of an n x n RGBA image that holds every
+/// visible pixel, with a pixel to spare, kept inside the image. None: nothing
+/// visible.
+fn glyph_square(px: &[u8], n: u32) -> Option<(u32, u32, u32)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (n, n, 0, 0);
+    for (k, p) in px.chunks_exact(4).enumerate() {
+        if p[3] > 16 {
+            let (x, y) = (k as u32 % n, k as u32 / n);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x0 > x1 {
+        return None;
+    }
+    let side = ((x1 - x0).max(y1 - y0) + 3).min(n);
+    // centered on the glyph, then moved back inside the image if it spills
+    let place = |lo: u32, hi: u32| ((lo + hi + 1) / 2).saturating_sub(side / 2).min(n - side);
+    Some((place(x0, x1), place(y0, y1), side))
 }
 
 impl Note {
@@ -202,5 +242,29 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, cb: std::sync::Arc<dyn Fn(Event) + Se
                 last = now;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(n: u32, dots: &[(u32, u32)]) -> Vec<u8> {
+        let mut px = vec![0u8; (n * n * 4) as usize];
+        for &(x, y) in dots {
+            px[((y * n + x) * 4 + 3) as usize] = 255;
+        }
+        px
+    }
+
+    #[test]
+    fn glyph_square_trims_the_empty_margin() {
+        // a 10 x 6 mark in the middle of 48 x 48: a 12 px square around it
+        assert_eq!(glyph_square(&image(48, &[(19, 21), (28, 26)]), 48), Some((18, 18, 12)));
+        // already edge to edge: the whole icon
+        assert_eq!(glyph_square(&image(48, &[(0, 0), (47, 47)]), 48), Some((0, 0, 48)));
+        // near a corner: the square stays inside the icon
+        assert_eq!(glyph_square(&image(48, &[(0, 0), (3, 3)]), 48), Some((0, 0, 6)));
+        assert_eq!(glyph_square(&image(48, &[]), 48), None);
     }
 }

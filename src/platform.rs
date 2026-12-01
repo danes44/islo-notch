@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
@@ -60,6 +60,7 @@ thread_local! {
     static HOST_HANDLER: RefCell<Option<HostHandler>> = const { RefCell::new(None) };
     static HOST: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static POINTER_HOOK: RefCell<Option<Rc<dyn Fn(HWND, Option<LogicalPosition>)>>> = const { RefCell::new(None) };
+    static MOVED_HOOK: RefCell<Option<Rc<dyn Fn(HWND)>>> = const { RefCell::new(None) };
 }
 
 /// Choose the window kind for the next component created with `Component::new()`.
@@ -82,6 +83,18 @@ pub fn set_host_handler(f: impl FnMut(HWND, u32, WPARAM, LPARAM) -> Option<LRESU
 /// The app uses this for hover so it doesn't depend on which Slint element is on top.
 pub fn set_pointer_hook(f: impl Fn(HWND, Option<LogicalPosition>) + 'static) {
     POINTER_HOOK.with(|h| *h.borrow_mut() = Some(Rc::new(f)));
+}
+
+/// Called when a normal window (Settings) moves or resizes, also while it's
+/// being dragged (Settings' glass shows what's behind its new place).
+pub fn set_moved_hook(f: impl Fn(HWND) + 'static) {
+    MOVED_HOOK.with(|h| *h.borrow_mut() = Some(Rc::new(f)));
+}
+
+fn moved_hook(hwnd: HWND) {
+    if let Some(f) = MOVED_HOOK.with(|h| h.borrow().clone()) {
+        f(hwnd);
+    }
 }
 
 fn pointer_hook(hwnd: HWND, p: Option<LogicalPosition>) {
@@ -204,6 +217,66 @@ pub struct WinWindow {
     /// Position and size of the last full upload, so later frames can send only the dirty rect.
     presented: Cell<Option<(i32, i32, u32, u32)>>,
     last_title: RefCell<String>,
+    /// The pointer over this window (the arrow, unless `set_cursor` says otherwise),
+    /// and the one the UI asks for right now (`mouse-cursor`; None: that default).
+    cursor: Cell<Pointer>,
+    ui_cursor: Cell<Option<Pointer>>,
+}
+
+/// A pointer: one of Windows' own, or Islo's open and closed grab hands
+/// (Windows has none; see hands.rs).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pointer {
+    System(PCWSTR),
+    Grab,
+    Grabbing,
+}
+
+thread_local! {
+    /// The grab hands made so far, by (closed, size in px): made once each.
+    static HANDS: RefCell<std::collections::HashMap<(bool, i32), HCURSOR>> = RefCell::new(std::collections::HashMap::new());
+}
+
+impl Pointer {
+    /// The cursor to show, sized for a window at `dpi`.
+    fn load(self, dpi: u32) -> Option<HCURSOR> {
+        match self {
+            Pointer::System(id) => unsafe { LoadCursorW(None, id).ok() },
+            Pointer::Grab => hand_cursor(false, dpi),
+            Pointer::Grabbing => hand_cursor(true, dpi),
+        }
+    }
+}
+
+/// One of Islo's grab hands as a Windows cursor, at the size Windows draws
+/// pointers at this dpi (bigger when you've made pointers bigger in Settings).
+fn hand_cursor(closed: bool, dpi: u32) -> Option<HCURSOR> {
+    let n = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) }.clamp(32, 256);
+    if let Some(c) = HANDS.with(|h| h.borrow().get(&(closed, n)).copied()) {
+        return Some(c);
+    }
+    let px = crate::hands::hand(closed, n as u32);
+    let c = unsafe {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = n;
+        bmi.bmiHeader.biHeight = -n; // top-down rows
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+        // (with an alpha channel the mask isn't used, but a cursor needs one)
+        let mask = CreateBitmap(n, n, 1, 1, None);
+        let info = ICONINFO { fIcon: false.into(), xHotspot: (n / 2) as u32, yHotspot: (n / 2) as u32, hbmMask: mask, hbmColor: color };
+        let c = CreateIconIndirect(&info).ok().map(|i| HCURSOR(i.0));
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        c
+    }?;
+    HANDS.with(|h| h.borrow_mut().insert((closed, n), c));
+    Some(c)
 }
 
 impl WinWindow {
@@ -225,6 +298,8 @@ impl WinWindow {
             sized_once: Cell::new(false),
             presented: Cell::new(None),
             last_title: RefCell::new(String::new()),
+            cursor: Cell::new(Pointer::System(IDC_ARROW)),
+            ui_cursor: Cell::new(None),
         });
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| PlatformError::Other(e.to_string()))?;
@@ -266,6 +341,21 @@ impl WinWindow {
 
     pub fn scale(&self) -> f32 {
         self.dpi_scale.get() * self.user_scale.get()
+    }
+
+    /// The pointer to show over this window when the UI asks for none.
+    pub fn set_cursor(&self, p: Pointer) {
+        self.cursor.set(p);
+    }
+
+    fn show_pointer(&self) {
+        let p = self.ui_cursor.get().unwrap_or(self.cursor.get());
+        let dpi = unsafe { GetDpiForWindow(self.hwnd.get()) }.max(96);
+        if let Some(c) = p.load(dpi).or_else(|| Pointer::System(IDC_ARROW).load(dpi)) {
+            unsafe {
+                SetCursor(Some(c));
+            }
+        }
     }
 
     pub fn set_scales(&self, dpi_scale: f32, user_scale: f32) {
@@ -457,11 +547,7 @@ impl WinWindow {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xffff) as u32 == HTCLIENT {
-                    unsafe {
-                        if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
-                            SetCursor(Some(c));
-                        }
-                    }
+                    self.show_pointer();
                     Some(LRESULT(1))
                 } else {
                     None
@@ -472,9 +558,16 @@ impl WinWindow {
                 let h = ((lp.0 >> 16) & 0xffff) as u32;
                 if w > 0 && h > 0 && PhysicalSize::new(w, h) != self.size.get() {
                     self.resize_surface(w, h);
+                    moved_hook(hwnd);
                     self.render_and_present();
                 }
                 Some(LRESULT(0))
+            }
+            // Dragging runs Windows' own message loop, so draw right here.
+            WM_MOVE if self.kind == Kind::Normal => {
+                moved_hook(hwnd);
+                self.render_and_present();
+                None
             }
             WM_PAINT if self.kind == Kind::Normal => {
                 unsafe {
@@ -562,6 +655,47 @@ impl WinWindow {
     }
 }
 
+impl i_slint_core::window::WindowAdapterInternal for WinWindow {
+    /// The pointer the UI asks for (a TouchArea's `mouse-cursor`), as Windows' own.
+    fn set_mouse_cursor(&self, cursor: i_slint_core::cursor::MouseCursorInner) {
+        use i_slint_core::cursor::MouseCursorInner;
+        use i_slint_core::items::BuiltInMouseCursor as C;
+        let id = match cursor {
+            MouseCursorInner::BuiltIn(c) => match c {
+                C::Default => None,
+                C::Grab => Some(Pointer::Grab),
+                C::Grabbing => Some(Pointer::Grabbing),
+                C::Pointer => Some(Pointer::System(IDC_HAND)),
+                C::Text => Some(Pointer::System(IDC_IBEAM)),
+                C::Move => Some(Pointer::System(IDC_SIZEALL)),
+                C::NotAllowed | C::NoDrop => Some(Pointer::System(IDC_NO)),
+                C::Wait => Some(Pointer::System(IDC_WAIT)),
+                C::Progress => Some(Pointer::System(IDC_APPSTARTING)),
+                C::Help => Some(Pointer::System(IDC_HELP)),
+                C::Crosshair => Some(Pointer::System(IDC_CROSS)),
+                C::ColResize | C::EResize | C::WResize | C::EwResize => Some(Pointer::System(IDC_SIZEWE)),
+                C::RowResize | C::NResize | C::SResize | C::NsResize => Some(Pointer::System(IDC_SIZENS)),
+                C::NeResize | C::SwResize | C::NeswResize => Some(Pointer::System(IDC_SIZENESW)),
+                C::NwResize | C::SeResize | C::NwseResize => Some(Pointer::System(IDC_SIZENWSE)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if self.ui_cursor.get() == id {
+            return;
+        }
+        self.ui_cursor.set(id);
+        // show it now if the pointer is over this window (else on the next move)
+        unsafe {
+            let mut pt = POINT::default();
+            let here = GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == self.hwnd.get();
+            if here || GetCapture() == self.hwnd.get() {
+                self.show_pointer();
+            }
+        }
+    }
+}
+
 impl Drop for WinWindow {
     fn drop(&mut self) {
         unsafe {
@@ -573,6 +707,11 @@ impl Drop for WinWindow {
 impl WindowAdapter for WinWindow {
     fn window(&self) -> &Window {
         &self.window
+    }
+
+    // (Slint's internal hook: the only way the UI's `mouse-cursor` reaches a platform)
+    fn internal(&self, _: i_slint_core::InternalToken) -> Option<&dyn i_slint_core::window::WindowAdapterInternal> {
+        Some(self)
     }
 
     fn renderer(&self) -> &dyn slint::platform::Renderer {

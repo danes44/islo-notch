@@ -58,9 +58,34 @@ Settings are saved in `islo.ini` next to the exe, so nothing is written to C:.
   Bluetooth (no pairing, no account). Any device in range can read the
   beacon: it carries your pet's name and an id that changes every time Islo
   starts, and your first name only if you turn on "Show my name".
+  **Wardrobe** (Settings → Mochi): a hat (beanie or earmuffs), a scarf, a
+  coat (puffer or sweater) and snow boots, each in one of the island's colors.
+  By default Mochi dresses only while it snows. Now and then Mochi climbs out
+  and walks along the top of the taskbar from one end to the other, stopping
+  once to look up (when it snows: in its winter clothes, on the drift,
+  leaving footprints). Click it and it hops. Carry Mochi anywhere on the
+  screen; let go and it lands on the island or the taskbar, whichever is
+  nearer.
 - **Notifications and calls** (after the one-time setup below). New
   notifications show briefly, then wait as a blue count. Calls arriving as
   notifications (Teams, WhatsApp, Phone Link, Zoom) show in green.
+- **Snow** (Settings → Snow, off until you turn it on): flakes drift down over
+  every monitor in the wind and settle into drifts along the top of the
+  taskbar, on the tops of windows and on desktop icons. Move a window and it
+  shakes its snow off; close it and the snow falls. Sweep the pointer through
+  a drift to brush it away. Pick Light, Snowy or Blizzard and how much wind.
+  It falls in front of your windows, and a program that fills a monitor (full
+  screen or a borderless window) covers it there; "Desktop only" keeps it
+  behind every app instead. Clicks go straight through, and it stops for the
+  lock screen and battery saver. With more than one monitor, only the
+  monitor with the full-screen program loses its snow. It needs hardware acceleration. The
+  island says hello about it once; click that to open its settings.
+- **Winter decorations** (Settings → Snow → Decorations): a tree with
+  twinkling lights, a snowman, gifts, a candy cane, a lantern and fairy lights
+  stand on the taskbar's top edge. Drag one along the taskbar (or in
+  Settings) to move it, pick Small, Medium or Large, and show them while it
+  snows, all of December or always. Snow settles on them, and Mochi stops to
+  look at them on its walks (and hops over the gifts).
 
 ### Updates
 
@@ -107,12 +132,14 @@ certificate or the Microsoft Store (options in `TODO.md`).
 
 | | What Islo does | Effect |
 |---|---|---|
-| Rendering | A tiny custom Win32 backend for Slint (`src/platform.rs`) draws with the CPU into a bitmap, shown by a layered window with per-pixel alpha | No GPU driver, browser engine or WebView in the process |
+| Rendering | A tiny custom Win32 backend for Slint (`src/platform.rs`) draws with the CPU into a bitmap, shown by a layered window with per-pixel alpha | No browser engine or WebView in the process, and no GPU driver unless Liquid Glass asks for one |
+| Liquid Glass | The screen behind is copied only on events (a window moves, the app changes). With hardware acceleration (on by default) the blur and lens run as Direct3D 11 compute shaders (`src/gpu.rs`), and only the finished glass comes back as an image; the device is let go when no glass needs it | About 12 MB more, 40 MB more while Settings is open. Off: the CPU draws the island's glass (`src/glass.rs`) and Settings uses Windows' blur |
 | Partial updates | Only the changed rectangle is sent to Windows | The waveform and lyric changes stay cheap |
 | Idle | The event loop sleeps in `MsgWaitForMultipleObjectsEx` | 0 % CPU while nothing changes |
 | Animating | Frames are paced with `DwmFlush` | In sync with the display, and only while something moves |
 | System events | Media, volume, brightness, battery, full screen, mic/camera (registry change events), Focus, Bluetooth and lyrics timing are all push or event-driven | One timer per lyric line, not a polling loop. The only fallback is a 2 s notification check if Windows refuses the change event for desktop apps |
 | Ambient loops | The waveform and the pet's bob run only while visible | They stop when hidden, in full screen, with reduced motion, or on battery saver |
+| Snow | Its own thread and Direct3D 11 device (`src/snow.rs`): a few hundred quads per frame into a DirectComposition swap chain per monitor, about 60 frames a second, composed by Windows on the graphics card. Click-through overlays that never take focus | Nothing at all while off. While on, a few percent of one core; no frames on a monitor a full-screen or borderless program covers (its overlay is hidden, so a game keeps its full-screen fast path), and asleep for presentation mode, the lock screen and battery saver |
 | Settings window | Built when opened, freed when closed | No memory used while closed |
 
 The Settings footer (About → Memory) shows live memory use. Check it there or in
@@ -140,6 +167,10 @@ src/package.rs        Settings > Notifications > Set up: writes out package/ and
 src/pet.rs            Mochi + Bluetooth LE beacons for visits
 src/system.rs         battery, full screen, tray, autostart, theme, monitors, hotkeys, flyout
 src/shelf.rs          drag & drop in/out, file icons
+src/glass.rs          Liquid Glass: screen copy behind a window, frost, lens (CPU path)
+src/gpu.rs            the same frost and lens as Direct3D 11 compute shaders
+src/snow.rs           Snow: its own thread, DirectComposition overlays, flakes, drifts
+src/decor.rs          Winter decorations: layout, sizes, fairy lights, outlines for the snow
 src/config.rs         islo.ini load/save
 src/snapshot.rs       (Linux/macOS only) renders UI states to PNG for review
 package/              sparse package manifest + logos (notifications), baked into Islo.exe by build.rs
@@ -183,7 +214,9 @@ res/                  app icon + exe manifest, pre-compiled (no resource compile
   `src\` or `ui\` and restarts Islo (about 15 s per save). A failed build keeps
   the running Islo up. Ctrl+C stops the loop and quits Islo. The dev Islo runs
   from `target\dev\` with its own `islo.ini`, and it replaces any Islo that is
-  already running.
+  already running. When the loop stops (Ctrl+C, or closing its terminal) it
+  deletes the whole build cache (`target\`, several GB), so the next start is
+  a full build of a few minutes. `dist\` is never touched.
 - **UI only, instantly:** open a `.slint` file in VS Code with the Slint
   extension and click "Show Preview" above a component. It redraws as you type.
   Set properties such as `compact-kind` or `lyric-state` in its side panel to see

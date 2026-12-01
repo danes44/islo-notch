@@ -1,0 +1,66 @@
+// Mochi out of the island: a small window just Mochi's size. It walks along
+// the taskbar (see app.rs, "taskbar walk"), or hangs from the pointer while
+// you carry it anywhere on the screen. Rust moves the window; this draws Mochi.
+
+import { Mochi, PetWear } from "icons.slint";
+
+export component PetWalker inherits Window {
+    no-frame: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
+    title: "Mochi";
+    width: 56px;
+    height: 64px;
+
+    in property <color> head: #000000;
+    in property <color> eyes: #d3b63b;
+    in property <color> eye-ring: transparent;
+    in property <length> size: 40px;
+    in property <float> dir: 1;          // walking right (1) or left (-1)
+    in property <bool> walking: true;    // hops along (stops for a moment of play)
+    in property <bool> held: false;      // hanging from the pointer
+    in property <float> look-up: 0;      // 1: watching a flake drift down
+    in property <bool> reduce-motion: false;
+    // a hop when clicked: Rust sets 1, then 0 (it lands with a bounce)
+    in property <float> jump: 0;
+    in property <int> face: 0;
+    callback clicked();
+    // pressed and pulled: picked up (Rust then follows the pointer)
+    callback grabbed();
+
+    property <float> hop: root.jump;
+    animate hop { duration: root.jump > 0 ? 140ms : 520ms; easing: root.jump > 0 ? ease-out : ease-out-bounce; }
+    // a little hop with each step, only while walking
+    property <length> step: root.walking && !root.held && !root.reduce-motion ? abs(sin(animation-tick() / 1ms * 0.42deg)) * 4px : 0px;
+    // dangling while held: a little stretched, eased back with a wobble on landing
+    property <float> dangle: root.held ? 0.14 : 0;
+    animate dangle { duration: root.held ? 110ms : 600ms; easing: root.held ? ease-out : ease-out-elastic; }
+
+    Mochi {
+        width: root.size;
+        height: root.size;
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - root.step - root.hop * 16px;
+        head: root.head;
+        eyes: root.eyes;
+        eye-ring: root.eye-ring;
+        awake: true;
+        stretch: 1 + root.dangle; // held by its ears: a little longer
+        // it looks where it's going, up at a flake, or at the pointer
+        look-x: ta.has-hover && !root.held ? clamp((ta.mouse-x - root.width / 2) / 20px, -1, 1) : root.dir * 0.8;
+        look-y: ta.has-hover && !root.held ? clamp((ta.mouse-y - root.height / 2) / 20px, -1, 1) : -root.look-up;
+        face: root.held ? 4 : ta.has-hover && root.face == 0 ? 9 : root.face;
+        lively: (ta.has-hover || root.held) && !root.reduce-motion;
+    }
+
+    ta := TouchArea {
+        // an open hand to pick Mochi up, a closed one while you carry it
+        mouse-cursor: root.held || self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        clicked => { root.clicked(); }
+        moved => {
+            if (self.pressed && !root.held && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 4px) {
+                root.grabbed();
+            }
+        }
+    }
+}

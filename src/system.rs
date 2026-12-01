@@ -116,6 +116,11 @@ unsafe extern "system" fn foreground_hook(_: HWINEVENTHOOK, _: u32, _: HWND, _: 
     }
 }
 
+/// Windows' presentation mode is on: no overlay on any monitor (Islo's snow sleeps).
+pub fn presentation_mode() -> bool {
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_PRESENTATION_MODE) }
+}
+
 /// Is something covering the whole of `monitor` right now?
 pub fn fullscreen_on(monitor: HMONITOR, ours: &[HWND]) -> bool {
     unsafe {
@@ -437,6 +442,15 @@ pub fn taskbar_edge() -> Option<crate::config::Edge> {
     }
 }
 
+/// The (main) taskbar's rectangle on screen, physical px (None if unknown).
+pub fn taskbar_rect() -> Option<RECT> {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } == 0 {
+        return None;
+    }
+    Some(abd.rc)
+}
+
 /// How thick the (main) taskbar is, in physical px (0 if unknown).
 pub fn taskbar_thickness() -> i32 {
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
@@ -510,6 +524,22 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     let v = BOOL(dark as i32);
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as _, 4);
+    }
+}
+
+/// Settings in Liquid Glass: Windows' Acrylic behind the whole window (the
+/// compositor blurs what's behind it on the GPU, at no cost to us). The frame
+/// reaches into the client area, so the window's own pixels show the blur
+/// wherever they're see-through. Windows 11 22H2+; older builds ignore it.
+pub fn set_glass_backdrop(hwnd: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::*;
+    use windows::Win32::UI::Controls::MARGINS;
+    let kind = if on { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_AUTO };
+    let m = if on { -1 } else { 0 };
+    let margins = MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as _, 4);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 }
 
